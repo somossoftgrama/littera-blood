@@ -1,0 +1,35 @@
+namespace littera_vt
+
+test "parser initializes in ground state" {
+    let p = Parser.new()
+    assert p.state is State.Ground
+}
+
+test "escape sequence transitions to escape state" {
+    let p = Parser.new()
+    p.advance(0x1b)
+    assert p.state is State.Escape
+}
+
+test "csi entry transition" {
+    let p = Parser.new()
+    p.advance(0x1b) // ESC
+    p.advance(0x5b) // '['
+    assert p.state is State.CsiEntry
+}
+
+test "csi parameter parsing" {
+    let p = Parser.new()
+    p.feed(b"\x1b[12;34H")
+    assert p.state is State.Ground
+    assert p.params[0] == 12
+    assert p.params[1] == 34
+}
+
+test "osc string parsing" {
+    let p = Parser.new()
+    p.feed(b"\x1b]0;littera\x07")
+    assert p.state is State.Ground
+    // Check if buffer contains "littera"
+    assert p.osc_buffer.len() == 9
+}
