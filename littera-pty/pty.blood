@@ -35,15 +35,36 @@ pub fn Pty.spawn(config: PtyConfig) -> Pty needs { std.os.Libc, std.sys.Process 
 }
 
 /// Write bytes to the pseudoterminal master.
-pub fn Pty.write(mut pty: Pty, bytes: [u8]) -> u64 fails { std.os.Errno } {
-    // Platform-specific write
-    fail std.os.Errno { code: std.os.ENOSYS }
+pub fn Pty.write(mut pty: Pty, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(pty.master_fd)
+    // Use pwrite with offset 0 as a standard write for the PTY master.
+    let n = try {
+        fd.pwrite(bytes, 0)?
+    } catch {
+        _ => {
+            let _ = std.os.into_raw(move fd)
+            fail std.os.Errno { code: std.os.EIO }
+        }
+    }
+    // Prevent the FD from being closed when it goes out of scope.
+    let _ = std.os.into_raw(move fd)
+    n
 }
 
 /// Read bytes from the pseudoterminal master.
-pub fn Pty.read(mut pty: Pty, mut buffer: [u8]) -> u64 fails { std.os.Errno } {
-    // Platform-specific read
-    fail std.os.Errno { code: std.os.ENOSYS }
+pub fn Pty.read(mut pty: Pty, mut buffer: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(pty.master_fd)
+    let n = try {
+        fd.read(mut buffer)?
+    } catch {
+        _ => {
+            let _ = std.os.into_raw(move fd)
+            fail std.os.Errno { code: std.os.EIO }
+        }
+    }
+    // Prevent the FD from being closed when it goes out of scope.
+    let _ = std.os.into_raw(move fd)
+    n
 }
 
 /// Resize the pseudoterminal window.
