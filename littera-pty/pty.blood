@@ -28,15 +28,9 @@ pub struct Pty {
 /// Open a new pseudoterminal and spawn the configured program.
 pub fn Pty.spawn(config: PtyConfig) -> Pty needs { std.os.Libc, std.sys.Process } fails { std.os.Errno } {
     if std.os.windows() {
-        // Windows ConPTY implementation
-        fail std.os.Errno { code: std.os.ENOSYS }
+        spawn_windows(config)?
     } else {
-        // Unix (Linux/macOS) implementation
-        // 1. Open master PTY
-        // 2. Grant and unlock slave
-        // 3. Fork and exec in child
-        // 4. Return master FD and child PID
-        fail std.os.Errno { code: std.os.ENOSYS }
+        spawn_unix(config)?
     }
 }
 
