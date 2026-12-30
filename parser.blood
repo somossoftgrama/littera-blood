@@ -35,19 +35,104 @@ pub fn Parser.new() -> Parser {
 /// Feed a chunk of raw terminal bytes into the parser.
 pub fn Parser.feed(mut p: Parser, bytes: [u8]) {
     for b in bytes {
-        p.advance(b)
+        let _ = p.advance_action(b)
     }
 }
 
-/// Advance the state machine by a single byte.
-pub fn Parser.advance(mut p: Parser, b: u8) {
+/// Advance the state machine by a single byte and return the resulting action.
+pub fn Parser.advance_action(mut p: Parser, b: u8) -> Action {
     match p.state {
-        State.Ground => p.ground(b),
-        State.Escape => p.escape(b),
-        State.CsiEntry => p.csi_entry(b),
-        State.CsiParam => p.csi_param(b),
-        State.CsiIgnore => p.csi_ignore(b),
-        State.OscString => p.osc_string(b),
+        State.Ground => p.ground_action(b),
+        State.Escape => p.escape_action(b),
+        State.CsiEntry => p.csi_entry_action(b),
+        State.CsiParam => p.csi_param_action(b),
+        State.CsiIgnore => {
+            p.csi_ignore(b)
+            Action.None
+        },
+        State.OscString => p.osc_string_action(b),
+    }
+}
+
+fn Parser.ground_action(mut p: Parser, b: u8) -> Action {
+    if b == 0x1b {
+        p.state = State.Escape
+        Action.None
+    } else if b < 0x20 {
+        Action.Execute { b: b }
+    } else {
+        Action.Print { ch: b.to_u32() }
+    }
+}
+
+fn Parser.escape_action(mut p: Parser, b: u8) -> Action {
+    if b == 0x5b { // '['
+        p.clear_params()
+        p.state = State.CsiEntry
+        Action.None
+    } else if b == 0x5d { // ']'
+        p.osc_buffer.clear()
+        p.state = State.OscString
+        Action.None
+    } else if b >= 0x20 && b <= 0x2f {
+        p.intermediate = b
+        Action.None
+    } else {
+        p.state = State.Ground
+        Action.None
+    }
+}
+
+fn Parser.csi_entry_action(mut p: Parser, b: u8) -> Action {
+    if b >= 0x3c && b <= 0x3f { // '<' '=' '>' '?'
+        p.private_marker = b
+        p.state = State.CsiParam
+        Action.None
+    } else if b >= 0x30 && b <= 0x39 { // '0'-'9'
+        p.param_digit(b)
+        p.state = State.CsiParam
+        Action.None
+    } else if b == 0x3b { // ';'
+        p.param_separator()
+        p.state = State.CsiParam
+        Action.None
+    } else if b >= 0x40 && b <= 0x7e {
+        p.state = State.Ground
+        Action.CsiDispatch { action: b, params: p.params, private_marker: p.private_marker }
+    } else {
+        p.state = State.CsiIgnore
+        Action.None
+    }
+}
+
+fn Parser.csi_param_action(mut p: Parser, b: u8) -> Action {
+    if b >= 0x30 && b <= 0x39 { // '0'-'9'
+        p.param_digit(b)
+        Action.None
+    } else if b == 0x3b { // ';'
+        p.param_separator()
+        Action.None
+    } else if b >= 0x40 && b <= 0x7e {
+        p.state = State.Ground
+        Action.CsiDispatch { action: b, params: p.params, private_marker: p.private_marker }
+    } else {
+        p.state = State.CsiIgnore
+        Action.None
+    }
+}
+
+fn Parser.osc_string_action(mut p: Parser, b: u8) -> Action {
+    if b == 0x07 { // BEL
+        p.state = State.Ground
+        Action.OscDispatch { buffer: p.osc_buffer.clone() }
+    } else if b == 0x1b { // ESC
+        p.state = State.Escape
+        Action.None
+    } else if b >= 0x20 {
+        p.osc_buffer.push(b)
+        Action.None
+    } else {
+        Action.None
     }
 }
 

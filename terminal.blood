@@ -1,0 +1,41 @@
+namespace littera_vt
+
+/// Actions produced by the parser.
+pub enum Action {
+    Print { ch: u32 },
+    Execute { b: u8 },
+    CsiDispatch { action: u8, params: [u16; 16], private_marker: u8 },
+    OscDispatch { buffer: Vec<u8> },
+    None,
+}
+
+/// The terminal state machine integrating the parser and the grid.
+pub struct Terminal {
+    parser: Parser,
+    grid: Grid,
+}
+
+pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
+    Terminal {
+        parser: Parser.new(),
+        grid: Grid.new(rows, cols),
+    }
+}
+
+/// Feed raw bytes into the terminal.
+pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
+    for b in bytes {
+        let action = t.parser.advance_action(b)
+        match action {
+            Action.Print { ch } => t.grid.print(ch),
+            Action.Execute { b } => t.grid.execute(b),
+            Action.CsiDispatch { action, params, private_marker } => {
+                // Handle CSI actions (cursor movement, erase, etc.)
+            },
+            Action.OscDispatch { buffer } => {
+                // Handle OSC actions (window title, colors, etc.)
+            },
+            Action.None => {},
+        }
+    }
+}

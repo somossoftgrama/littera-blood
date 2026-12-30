@@ -7,14 +7,14 @@ test "parser initializes in ground state" {
 
 test "escape sequence transitions to escape state" {
     let p = Parser.new()
-    p.advance(0x1b)
+    let _ = p.advance_action(0x1b)
     assert p.state is State.Escape
 }
 
 test "csi entry transition" {
     let p = Parser.new()
-    p.advance(0x1b) // ESC
-    p.advance(0x5b) // '['
+    let _ = p.advance_action(0x1b) // ESC
+    let _ = p.advance_action(0x5b) // '['
     assert p.state is State.CsiEntry
 }
 

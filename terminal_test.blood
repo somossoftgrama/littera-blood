@@ -1,0 +1,16 @@
+namespace littera_vt
+
+test "terminal feeds text and updates grid" {
+    let t = Terminal.new(24, 80)
+    t.feed(b"Hello")
+    assert t.grid.cursor_col == 5
+    assert t.grid.rows[0].cells[0].ch == 72 // 'H'
+    assert t.grid.rows[0].cells[4].ch == 111 // 'o'
+}
+
+test "terminal handles newline" {
+    let t = Terminal.new(24, 80)
+    t.feed(b"A\n")
+    assert t.grid.cursor_row == 1
+    assert t.grid.cursor_col == 1
+}

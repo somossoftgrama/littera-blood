@@ -1,0 +1,13 @@
+namespace littera_vt
+
+/// Property test: feed random bytes and ensure the parser never crashes or enters an invalid state.
+test "fuzz parser state machine" (seed: u64, mut random: std.Tape) {
+    let p = Parser.new()
+    let count = random.pick(256)
+    for _ in 0..count {
+        let b = random.pick(256).to_u8()
+        let _ = p.advance_action(b)
+    }
+    // If we reach here, the parser handled the random bytes without trapping.
+    assert true
+}

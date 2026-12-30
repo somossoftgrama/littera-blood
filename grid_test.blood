@@ -1,0 +1,33 @@
+namespace littera_vt
+
+test "grid initializes correctly" {
+    let g = Grid.new(24, 80)
+    assert g.rows_count == 24
+    assert g.cols == 80
+    assert g.cursor_row == 0
+    assert g.cursor_col == 0
+}
+
+test "grid prints character and advances cursor" {
+    let g = Grid.new(24, 80)
+    g.print(65) // 'A'
+    assert g.cursor_col == 1
+    let row = g.rows[0]
+    assert row.cells[0].ch == 65
+}
+
+test "grid handles backspace" {
+    let g = Grid.new(24, 80)
+    g.print(65) // 'A'
+    g.execute(0x08) // BS
+    assert g.cursor_col == 0
+}
+
+test "grid handles newline and carriage return" {
+    let g = Grid.new(24, 80)
+    g.print(65) // 'A'
+    g.execute(0x0a) // LF
+    g.execute(0x0d) // CR
+    assert g.cursor_row == 1
+    assert g.cursor_col == 0
+}
