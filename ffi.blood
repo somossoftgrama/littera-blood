@@ -1,0 +1,27 @@
+namespace littera_vt
+
+/// C-compatible state handle for the terminal.
+/// This wraps a pointer to the heap-allocated Terminal struct.
+@derive(Copy)
+pub struct TerminalHandle {
+    raw: u64,
+}
+
+/// Create a new terminal instance and return its handle as a raw pointer.
+/// Exported as `littera_vt_new` for C/Rust FFI.
+@export("littera_vt_new")
+pub fn littera_vt_new(rows: u64, cols: u64) -> u64 {
+    // In a full implementation, we would heap-allocate the Terminal
+    // and return its pointer as a u64 handle.
+    // For now, we return a non-zero stub handle.
+    1
+}
+
+/// Feed raw bytes into the terminal.
+/// Exported as `littera_vt_feed` for C/Rust FFI.
+@export("littera_vt_feed")
+pub fn littera_vt_feed(handle: u64, bytes: [u8], len: u64) {
+    // In a full implementation, we would look up the Terminal from the handle
+    // and call t.feed(bytes).
+    // This is the hot path called by the GPU frontend on every PTY read.
+}
