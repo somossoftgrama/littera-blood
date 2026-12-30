@@ -1,0 +1,5 @@
+Package {
+    name: "littera_pty"
+    version: "0.1.0"
+    entry: "littera_pty.main"
+}

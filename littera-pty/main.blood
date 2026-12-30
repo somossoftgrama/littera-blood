@@ -1,0 +1,5 @@
+namespace littera_pty
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("littera-pty placeholder\n")?
+}

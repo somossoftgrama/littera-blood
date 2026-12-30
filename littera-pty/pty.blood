@@ -1,0 +1,57 @@
+namespace littera_pty
+
+/// Configuration for a pseudoterminal session.
+pub struct PtyConfig {
+    program: str,
+    args: Vec<str>,
+    cols: u16,
+    rows: u16,
+}
+
+pub fn PtyConfig.new(move program: str) -> PtyConfig {
+    PtyConfig {
+        program: program,
+        args: Vec.new(),
+        cols: 80,
+        rows: 24,
+    }
+}
+
+/// A cross-platform pseudoterminal session.
+/// On Unix (Linux/macOS), this wraps posix_openpt and fork/exec.
+/// On Windows, this wraps the ConPTY API.
+pub struct Pty {
+    master_fd: i32,
+    child_pid: i32,
+}
+
+/// Open a new pseudoterminal and spawn the configured program.
+pub fn Pty.spawn(config: PtyConfig) -> Pty fails { std.os.Errno } {
+    // Platform-specific implementation will go here.
+    // For now, we return a stub that fails with ENOSYS if not implemented.
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+/// Write bytes to the pseudoterminal master.
+pub fn Pty.write(mut pty: Pty, bytes: [u8]) -> u64 fails { std.os.Errno } {
+    // Platform-specific write
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+/// Read bytes from the pseudoterminal master.
+pub fn Pty.read(mut pty: Pty, mut buffer: [u8]) -> u64 fails { std.os.Errno } {
+    // Platform-specific read
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+/// Resize the pseudoterminal window.
+pub fn Pty.resize(mut pty: Pty, cols: u16, rows: u16) fails { std.os.Errno } {
+    // Platform-specific resize (TIOCSWINSZ on Unix, ResizePseudoConsole on Windows)
+    fail std.os.Errno { code: std.os.ENOSYS }
+}
+
+/// Close the pseudoterminal and wait for the child process to exit.
+pub fn Pty.close(move pty: Pty) -> i32 fails { std.os.Errno } {
+    // Platform-specific cleanup
+    0
+}
