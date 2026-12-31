@@ -847,6 +847,51 @@ mod tests {
     }
 
     #[test]
+    fn footer_row_paints_the_selection_background() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 12);
+        term.feed(b"abc");
+        let grid = term.snapshot();
+        let theme = Theme::default();
+        // Replace the last row with a footer (search prompt).
+        let footer = crate::window::Footer {
+            text: "/abc".into(),
+            cursor: 4,
+            right: "match".into(),
+        };
+        let sel = ((theme.selection[0] as u32) << 16)
+            | ((theme.selection[1] as u32) << 8)
+            | theme.selection[2] as u32;
+        let fg = ((theme.fg[0] as u32) << 16) | ((theme.fg[1] as u32) << 8) | theme.fg[2] as u32;
+        let cur = ((theme.cursor[0] as u32) << 16)
+            | ((theme.cursor[1] as u32) << 8)
+            | theme.cursor[2] as u32;
+        let row = crate::window::footer_cells(&footer, 12, fg, sel, cur);
+        let mut cells = grid.clone();
+        for (i, cell) in row.iter().enumerate() {
+            cells[12 + i] = *cell;
+        }
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            return;
+        };
+        let (w, h, rgba) = gpu.render_to_rgba(&cells, 12, 2, theme);
+        let (cw, ch) = gpu.cell_size();
+        // A pixel in the middle of the footer row, away from the glyphs.
+        let x = (cw as u32 * 8).max(1).min(w - 1);
+        let y = (h - ch as u32 / 2).max(0).min(h - 1);
+        let i = ((y * w + x) * 4) as usize;
+        let px = [rgba[i], rgba[i + 1], rgba[i + 2]];
+        let d = |a: u8, b: u8| (a as i32 - b as i32).abs();
+        assert!(
+            d(px[0], theme.selection[0]) <= 2
+                && d(px[1], theme.selection[1]) <= 2
+                && d(px[2], theme.selection[2]) <= 2,
+            "footer background {px:?} should match the selection colour {:?}",
+            theme.selection
+        );
+    }
+
+    #[test]
     fn osc4_palette_colour_reaches_the_pixels() {
         let _rt = Runtime::enter();
         let mut term = Terminal::new(2, 8);

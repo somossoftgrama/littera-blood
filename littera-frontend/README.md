@@ -82,6 +82,9 @@ means "pick the platform default".
 The config file is watched: editing it applies the new font, colours, padding,
 cursor and scrollback without restarting.
 
+Search, rename, hint, vi and paste prompts are drawn in a footer line over the
+bottom row, so the window title stays the shell's own title.
+
 Bells (`\a`) and OSC 9/777 notifications follow the `[bell]` table: an optional
 command runs (rate limited, with `LITTERA_NOTIFY` for notifications) and
 `duration_ms` flashes the background with `bell.color`. Multiline pastes go

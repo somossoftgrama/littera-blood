@@ -166,6 +166,68 @@ fn open_url(uri: &str) {
     let _ = command.arg(uri).spawn();
 }
 
+/// One-line footer drawn over the bottom grid row (search, rename, prompts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footer {
+    pub text: String,
+    /// Column of the text caret.
+    pub cursor: usize,
+    /// Right-aligned text, e.g. a match counter.
+    pub right: String,
+}
+
+/// Footer for the search prompt: `/query` forward, `?query` backwards.
+pub fn search_footer(query: &str, forward: bool, matched: bool) -> Footer {
+    let prefix = if forward { '/' } else { '?' };
+    let text = format!("{prefix}{query}");
+    let right = if query.is_empty() {
+        String::new()
+    } else if matched {
+        "match".to_string()
+    } else {
+        "no match".to_string()
+    };
+    let cursor = text.chars().count();
+    Footer {
+        text,
+        cursor,
+        right,
+    }
+}
+
+/// Build the footer row as cells: selection-coloured background, text at the
+/// left with a block caret, optional text right-aligned.
+pub fn footer_cells(footer: &Footer, cols: usize, fg: u32, bg: u32, caret_bg: u32) -> Vec<Cell> {
+    let mut row: Vec<Cell> = (0..cols)
+        .map(|_| Cell {
+            ch: ' ' as u32,
+            fg,
+            bg,
+            flags: 0,
+            link: 0,
+        })
+        .collect();
+    let text_chars: Vec<char> = footer.text.chars().collect();
+    for (i, ch) in text_chars.iter().enumerate() {
+        if i < cols {
+            row[i].ch = *ch as u32;
+        }
+    }
+    if footer.cursor < cols {
+        row[footer.cursor].ch = ' ' as u32;
+        row[footer.cursor].bg = caret_bg;
+        row[footer.cursor].fg = bg;
+    }
+    let right_chars: Vec<char> = footer.right.chars().collect();
+    if right_chars.len() < cols {
+        let start = cols - right_chars.len();
+        for (i, ch) in right_chars.iter().enumerate() {
+            row[start + i].ch = *ch as u32;
+        }
+    }
+    row
+}
+
 /// Drop C0 (except TAB, LF, CR), DEL and C1 control characters from a paste.
 pub fn sanitize_paste(text: &str) -> String {
     text.chars()
@@ -909,8 +971,6 @@ impl App {
                     tab.manual_title = true;
                 }
             }
-            self.window_title.clear();
-            self.sync_window_title();
         }
     }
 
@@ -924,11 +984,7 @@ impl App {
         }
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => self.commit_rename(),
-            Key::Named(NamedKey::Escape) => {
-                self.rename = None;
-                self.window_title.clear();
-                self.sync_window_title();
-            }
+            Key::Named(NamedKey::Escape) => self.rename = None,
             Key::Named(NamedKey::Backspace) => {
                 if let Some(text) = self.rename.as_mut() {
                     text.pop();
@@ -1090,13 +1146,7 @@ impl App {
                 tab.pty.write(&payload);
             }
         } else if paste_needs_confirm(&clean) {
-            let lines = clean.lines().count();
             self.pending_paste = Some(clean);
-            if let Some(window) = self.window.as_ref() {
-                window.set_title(&format!(
-                    "Paste {lines} lines without bracketed paste? (y/N)"
-                ));
-            }
         } else if let Some(tab) = self.active_tab() {
             tab.pty.write(clean.as_bytes());
         }
@@ -1127,8 +1177,6 @@ impl App {
                 tab.pty.write(pending.as_bytes());
             }
         }
-        self.window_title.clear();
-        self.sync_window_title();
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1322,10 +1370,79 @@ impl App {
         self.notify_text = Some(text.to_string());
         self.notify_until = Some(Instant::now() + Duration::from_secs(3));
         if let Some(window) = self.window.as_ref() {
-            window.set_title(text);
             window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            window.request_redraw();
         }
         self.run_bell_command(Some(text));
+    }
+
+    /// The footer line to draw over the bottom row, if any. Priorities match
+    /// the rust build: pending prompt, rename, search, then status text.
+    fn footer(&self) -> Option<Footer> {
+        if let Some(pending) = &self.pending_paste {
+            let msg = format!(
+                "Paste {} lines without bracketed paste? (y/N)",
+                pending.lines().count()
+            );
+            let cursor = msg.chars().count();
+            return Some(Footer {
+                text: msg,
+                cursor,
+                right: String::new(),
+            });
+        }
+        if let Some(edit) = &self.rename {
+            let text = format!("Rename: {edit}");
+            let cursor = text.chars().count();
+            return Some(Footer {
+                text,
+                cursor,
+                right: String::new(),
+            });
+        }
+        if let Some(query) = &self.search {
+            return Some(search_footer(
+                query,
+                self.search_forward,
+                self.search_match.is_some(),
+            ));
+        }
+        if let Some(note) = &self.notify_text {
+            let cursor = usize::MAX;
+            return Some(Footer {
+                text: note.clone(),
+                cursor,
+                right: String::new(),
+            });
+        }
+        if let Some((hints, _typed)) = &self.hints {
+            // One line summary of the hint labels, cut to fit the screen.
+            let parts: Vec<String> = hints
+                .iter()
+                .map(|h| {
+                    let short: String = h.text.chars().take(24).collect();
+                    format!("{}={}", h.label, short)
+                })
+                .collect();
+            return Some(Footer {
+                text: format!("Hints: {}", parts.join(" ")),
+                cursor: usize::MAX,
+                right: String::new(),
+            });
+        }
+        if let Some(vi) = &self.vi {
+            let right = match vi.mode {
+                ViMode::Char => "VISUAL",
+                ViMode::Line => "V-LINE",
+                ViMode::Normal => "NORMAL",
+            };
+            return Some(Footer {
+                text: "-- VI --".to_string(),
+                cursor: usize::MAX,
+                right: right.to_string(),
+            });
+        }
+        None
     }
 
     /// Re-read the config file when its mtime changed.
@@ -1471,7 +1588,6 @@ impl App {
         });
         self.sync_vi_selection();
         if let Some(window) = self.window.as_ref() {
-            window.set_title("-- VI --");
             window.request_redraw();
         }
     }
@@ -1479,8 +1595,6 @@ impl App {
     fn exit_vi(&mut self) {
         self.vi = None;
         self.selection = None;
-        self.window_title.clear();
-        self.sync_window_title();
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1663,28 +1777,24 @@ impl App {
         }
         let found = scan_hints(&lines, "abcdefghijklmnopqrstuvwxyz", 26);
         if found.is_empty() {
+            self.notify_text = Some("No hints on screen".to_string());
+            self.notify_until = Some(Instant::now() + Duration::from_millis(1500));
             if let Some(window) = self.window.as_ref() {
-                window.set_title("No hints on screen");
+                window.request_redraw();
             }
             return;
         }
-        let summary: Vec<String> = found
-            .iter()
-            .map(|h| {
-                let short: String = h.text.chars().take(28).collect();
-                format!("{}={}", h.label, short)
-            })
-            .collect();
-        if let Some(window) = self.window.as_ref() {
-            window.set_title(&format!("Hints: {}", summary.join(" ")));
-        }
         self.hints = Some((found, String::new()));
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
     }
 
     fn close_hints(&mut self) {
         self.hints = None;
-        self.window_title.clear();
-        self.sync_window_title();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
     }
 
     /// Activate a hint: URLs open, anything else is copied. Shift selects the
@@ -1749,7 +1859,7 @@ impl App {
         self.search_forward = forward;
         self.search_match = None;
         if let Some(window) = self.window.as_ref() {
-            window.set_title("Search: ");
+            window.request_redraw();
         }
     }
 
@@ -1757,8 +1867,6 @@ impl App {
         self.search = None;
         self.search_match = None;
         self.selection = None;
-        self.window_title.clear();
-        self.sync_window_title();
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
@@ -1810,7 +1918,6 @@ impl App {
                 // Highlight the match on the row where it now sits.
                 self.selection = Some(((row, col), (row, col + len - 1)));
                 if let Some(window) = self.window.as_ref() {
-                    window.set_title(&format!("Search: {query}"));
                     window.request_redraw();
                 }
             }
@@ -1818,7 +1925,6 @@ impl App {
                 self.search_match = None;
                 self.selection = None;
                 if let Some(window) = self.window.as_ref() {
-                    window.set_title(&format!("Search: {query} (no matches)"));
                     window.request_redraw();
                 }
             }
@@ -1985,6 +2091,7 @@ impl App {
 
     fn redraw(&mut self) {
         let bounds = self.selection_bounds();
+        let footer = self.footer();
         let show_bar = self.tabs.len() > 1;
         let active = self.active;
         let bars: Vec<String> = self
@@ -1992,11 +2099,7 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                if i == active {
-                    if let Some(edit) = &self.rename {
-                        return format!("{edit}_");
-                    }
-                }
+                let _ = i;
                 t.title.clone()
             })
             .collect();
@@ -2030,7 +2133,7 @@ impl App {
         let scroll_view = tab.term.scroll(0);
         let grid = tab.term.snapshot();
 
-        let (cells, total_rows, shift) = if show_bar {
+        let (mut cells, total_rows, shift) = if show_bar {
             let mut all = tab_bar_row(&bars, active, cols);
             all.extend_from_slice(&grid);
             (all, rows + 1, 1usize)
@@ -2038,17 +2141,38 @@ impl App {
             (grid, rows, 0usize)
         };
 
+        // Footer overlay on the bottom row.
+        if let Some(f) = &footer {
+            let fg_rgb = ((self.theme.fg[0] as u32) << 16)
+                | ((self.theme.fg[1] as u32) << 8)
+                | self.theme.fg[2] as u32;
+            let sel_rgb = ((self.theme.selection[0] as u32) << 16)
+                | ((self.theme.selection[1] as u32) << 8)
+                | self.theme.selection[2] as u32;
+            let cur_rgb = ((self.theme.cursor[0] as u32) << 16)
+                | ((self.theme.cursor[1] as u32) << 8)
+                | self.theme.cursor[2] as u32;
+            let row = footer_cells(f, cols, fg_rgb, sel_rgb, cur_rgb);
+            let last = (total_rows - 1) * cols;
+            for (i, cell) in row.iter().enumerate() {
+                if last + i < cells.len() {
+                    cells[last + i] = *cell;
+                }
+            }
+        }
         gpu.set_selection(
             bounds.map(|(r0, c0, r1, c1)| {
                 (r0.saturating_sub(shift), c0, r1.saturating_sub(shift), c1)
             }),
         );
         let blink_visible = !self.settings.cursor.blink || self.blink_on;
-        gpu.set_cursor(if cvis && scroll_view == 0 && blink_visible {
-            Some((crow + shift, ccol))
-        } else {
-            None
-        });
+        gpu.set_cursor(
+            if cvis && scroll_view == 0 && blink_visible && footer.is_none() {
+                Some((crow + shift, ccol))
+            } else {
+                None
+            },
+        );
         // Visual bell: mix the bell colour into the background while it lasts.
         let mut theme = self.theme;
         if let Some(until) = self.bell_until {
@@ -2272,8 +2396,6 @@ impl ApplicationHandler<UserEvent> for App {
             if now >= until {
                 self.notify_until = None;
                 self.notify_text = None;
-                self.window_title.clear();
-                self.sync_window_title();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -2855,6 +2977,54 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn footer_cells_place_text_caret_and_right_label() {
+        let footer = Footer {
+            text: "/needle".into(),
+            cursor: 7,
+            right: "match".into(),
+        };
+        let row = footer_cells(&footer, 20, 0xdddddd, 0x3a4a6a, 0xffffff);
+        assert_eq!(row.len(), 20);
+        let text: String = row
+            .iter()
+            .map(|c| char::from_u32(c.ch).unwrap_or(' '))
+            .collect();
+        assert!(text.starts_with("/needle"));
+        assert!(text.ends_with("match"));
+        // Every cell uses the selection background.
+        assert!(row.iter().all(|c| c.bg == 0x3a4a6a || c.bg == 0xffffff));
+        // The caret sits at the cursor column with the caret colour.
+        assert_eq!(row[7].bg, 0xffffff);
+        assert_eq!(row[6].bg, 0x3a4a6a);
+    }
+
+    #[test]
+    fn footer_cells_clip_when_the_text_is_too_long() {
+        let footer = Footer {
+            text: "0123456789abcdefghij".into(),
+            cursor: 99,
+            right: "R".into(),
+        };
+        let row = footer_cells(&footer, 10, 1, 2, 3);
+        assert_eq!(row.len(), 10);
+        // No caret cell because the cursor is off screen.
+        assert!(row.iter().all(|c| c.bg == 2));
+    }
+
+    #[test]
+    fn search_footer_shows_direction_and_match_state() {
+        let f = search_footer("abc", true, true);
+        assert_eq!(f.text, "/abc");
+        assert_eq!(f.right, "match");
+        assert_eq!(f.cursor, 4);
+        let back = search_footer("abc", false, false);
+        assert_eq!(back.text, "?abc");
+        assert_eq!(back.right, "no match");
+        let empty = search_footer("", true, false);
+        assert_eq!(empty.right, "");
     }
 
     #[test]
