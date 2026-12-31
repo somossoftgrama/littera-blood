@@ -22,6 +22,7 @@ pub struct Terminal {
     fg: u32,
     bg: u32,
     flags: u16,
+    cursor_visible: bool,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -31,7 +32,13 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         fg: 0,
         bg: 0,
         flags: 0,
+        cursor_visible: true,
     }
+}
+
+/// Cursor position and visibility as (row, col, visible).
+pub fn Terminal.cursor(t: Terminal) -> (u64, u64, bool) {
+    (t.grid.cursor_row, t.grid.cursor_col, t.cursor_visible)
 }
 
 /// Resize the grid, keeping the content that still fits.
@@ -47,8 +54,14 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
             Action.Print { ch } => t.grid.print_styled(ch, t.fg, t.bg, t.flags),
             Action.Execute { b } => t.grid.execute(b),
             Action.CsiDispatch { action, params, count, private_marker } => {
-                if private_marker == 0 && action == 109 { // 'm' -> SGR
-                    t.sgr(params, count)
+                if private_marker == 0 {
+                    if action == 109 { // 'm' -> SGR
+                        t.sgr(params, count)
+                    } else {
+                        t.csi(action, params, count)
+                    }
+                } else if private_marker == 63 { // '?'
+                    t.private_mode(action, params, count)
                 }
             },
             Action.OscDispatch { buffer } => {
@@ -56,6 +69,72 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
             },
             Action.None => {},
         }
+    }
+}
+
+/// Handle a public CSI sequence: cursor movement, erase, margins.
+pub fn Terminal.csi(mut t: Terminal, action: u8, params: [u16; 16], count: u64) {
+    let p0 = if count > 0 { params[0] } else { 0 }
+    let p1 = if count > 1 { params[1] } else { 0 }
+    let n0 = if p0 == 0 { 1u64 } else { p0.to_u64() }
+    let n1 = if p1 == 0 { 1u64 } else { p1.to_u64() }
+    if action == 65 { // 'A' cursor up
+        t.grid.move_by(-(n0.to_i64()), 0)
+    } else if action == 66 { // 'B' cursor down
+        t.grid.move_by(n0.to_i64(), 0)
+    } else if action == 67 { // 'C' cursor forward
+        t.grid.move_by(0, n0.to_i64())
+    } else if action == 68 { // 'D' cursor back
+        t.grid.move_by(0, -(n0.to_i64()))
+    } else if action == 69 { // 'E' next line
+        t.grid.move_by(n0.to_i64(), 0)
+        t.grid.cursor_to(t.grid.cursor_row, 0)
+    } else if action == 70 { // 'F' previous line
+        t.grid.move_by(-(n0.to_i64()), 0)
+        t.grid.cursor_to(t.grid.cursor_row, 0)
+    } else if action == 71 || action == 96 { // 'G' or '`' column
+        t.grid.cursor_to(t.grid.cursor_row, n0 - 1)
+    } else if action == 72 || action == 102 { // 'H' or 'f' position
+        t.grid.cursor_to(n0 - 1, n1 - 1)
+    } else if action == 100 { // 'd' row
+        t.grid.cursor_to(n0 - 1, t.grid.cursor_col)
+    } else if action == 74 { // 'J' erase display
+        t.grid.erase_display(p0)
+    } else if action == 75 { // 'K' erase line
+        t.grid.erase_line(p0)
+    } else if action == 76 { // 'L' insert lines
+        t.grid.insert_lines(n0)
+    } else if action == 77 { // 'M' delete lines
+        t.grid.delete_lines(n0)
+    } else if action == 80 { // 'P' delete chars
+        t.grid.delete_chars(n0)
+    } else if action == 88 { // 'X' erase chars
+        t.grid.erase_chars(n0)
+    } else if action == 64 { // '@' insert chars
+        t.grid.insert_chars(n0)
+    } else if action == 83 { // 'S' scroll up
+        let (top, bottom) = (t.grid.top, t.grid.bottom)
+        t.grid.scroll_region_up(top, bottom, n0)
+    } else if action == 84 { // 'T' scroll down
+        let (top, bottom) = (t.grid.top, t.grid.bottom)
+        t.grid.scroll_region_down(top, bottom, n0)
+    } else if action == 114 { // 'r' set scroll region
+        let top = if p0 == 0 { 1 } else { p0.to_u64() }
+        let bottom = if p1 == 0 { t.grid.rows_count } else { p1.to_u64() }
+        t.grid.set_region(top - 1, bottom - 1)
+    }
+}
+
+/// Handle a private mode set/reset (?25h, ?25l, ...).
+pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], count: u64) {
+    let enable = action == 104 // 'h'
+    let i: u64 = 0
+    while i < count && i < 16 {
+        let m = params[i]
+        if m == 25 {
+            t.cursor_visible = enable
+        }
+        i = i + 1
     }
 }
 

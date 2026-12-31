@@ -131,6 +131,8 @@ impl App {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let cells = term.snapshot();
+        let (crow, ccol, cvis) = term.cursor();
+        gpu.set_cursor(if cvis { Some((crow, ccol)) } else { None });
         gpu.render_to_view(
             &view,
             config.width,

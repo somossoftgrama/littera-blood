@@ -18,6 +18,7 @@ extern "C" {
     // `mut [u8]` out-parameter arrives as (ptr, size_t).
     fn littera_vt_snapshot(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64;
+    fn littera_vt_cursor(handle: u64) -> u64;
     fn littera_vt_free(handle: u64);
 
     // Blood embedding runtime: a foreign thread must register before calling
@@ -125,6 +126,15 @@ impl Terminal {
         self.cols = cols;
     }
 
+    /// Cursor position and visibility from the Blood core.
+    pub fn cursor(&self) -> (usize, usize, bool) {
+        let v = unsafe { littera_vt_cursor(self.handle) };
+        assert_no_trap("littera_vt_cursor");
+        let row = (v >> 40) as usize;
+        let col = ((v >> 8) & 0xffff_ffff) as usize;
+        (row, col, (v & 1) != 0)
+    }
+
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
@@ -204,6 +214,17 @@ mod tests {
         let cells = term.snapshot();
         assert_eq!(cells[0].ch, 'R' as u32);
         assert_eq!(cells[0].fg, 0xcd3131);
+    }
+
+    #[test]
+    fn cursor_tracks_csi_movement() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(4, 16);
+        assert_eq!(term.cursor(), (0, 0, true));
+        term.feed(b"\x1b[3;5H");
+        assert_eq!(term.cursor(), (2, 4, true));
+        term.feed(b"\x1b[?25l");
+        assert_eq!(term.cursor().2, false);
     }
 
     #[test]

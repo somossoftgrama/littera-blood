@@ -90,6 +90,7 @@ pub struct GpuRenderer {
     glyphs: HashMap<char, Option<AtlasEntry>>,
     vertex_buf: Option<(wgpu::Buffer, u64)>,
     raster: GridRenderer,
+    cursor: Option<(usize, usize)>,
 }
 
 impl GpuRenderer {
@@ -238,6 +239,7 @@ impl GpuRenderer {
             glyphs: HashMap::new(),
             vertex_buf: None,
             raster: GridRenderer::new(family, font_size, scale),
+            cursor: None,
         })
     }
 
@@ -263,6 +265,11 @@ impl GpuRenderer {
 
     pub fn cell_size(&self) -> (f32, f32) {
         self.raster.cell_size()
+    }
+
+    /// Show the block cursor at this (row, col), or hide it with None.
+    pub fn set_cursor(&mut self, cursor: Option<(usize, usize)>) {
+        self.cursor = cursor;
     }
 
     /// Rasterize a character into the atlas on demand.
@@ -384,7 +391,8 @@ impl GpuRenderer {
                 let x = col as f32 * cell_w;
                 let y = row as f32 * cell_h;
 
-                let inverse = (cell.flags & 8) != 0;
+                let is_cursor = self.cursor == Some((row, col));
+                let inverse = (cell.flags & 8) != 0 || is_cursor;
                 let eff_bg = if inverse { cell.fg } else { cell.bg };
                 let eff_fg = if inverse { cell.bg } else { cell.fg };
 

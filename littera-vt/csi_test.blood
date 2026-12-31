@@ -1,0 +1,71 @@
+namespace littera_vt
+
+test "csi cursor movement and positioning" {
+    let t = Terminal.new(6, 12)
+    t.feed(b"\x1b[3;5H") // row 3, col 5 (1-based)
+    let (r, c, _) = t.cursor()
+    assert r == 2
+    assert c == 4
+
+    t.feed(b"\x1b[2A") // up 2
+    let (r2, _, _) = t.cursor()
+    assert r2 == 0
+
+    t.feed(b"\x1b[3C") // forward 3
+    let (_, c2, _) = t.cursor()
+    assert c2 == 7
+
+    t.feed(b"\x1b[G") // column 1
+    let (_, c3, _) = t.cursor()
+    assert c3 == 0
+}
+
+test "csi erase line and display" {
+    let t = Terminal.new(4, 8)
+    t.feed(b"abcdefgh")
+    t.feed(b"\x1b[1;4H") // row 1, col 4
+    t.feed(b"\x1b[K") // erase from cursor to end of line
+    assert t.grid.rows[0].cells[2].ch == 99 // 'c'
+    assert t.grid.rows[0].cells[3].ch == 32 // blank
+
+    t.feed(b"\x1b[2J") // erase everything
+    assert t.grid.rows[0].cells[0].ch == 32
+}
+
+test "scroll region limits autoscroll" {
+    let t = Terminal.new(5, 6)
+    t.feed(b"\x1b[2;4r") // region rows 2..4
+    // Fill the bottom of the region and overflow once.
+    t.feed(b"\x1b[4;1H")
+    t.feed(b"X\r\nY")
+
+    // Row 1 (outside the region) stays untouched and blank.
+    assert t.grid.rows[0].cells[0].ch == 32
+    // The 'X' scrolled up from the bottom of the region to row 3.
+    assert t.grid.rows[2].cells[0].ch == 88
+    // The new line landed on the bottom of the region.
+    assert t.grid.rows[3].cells[0].ch == 89
+    // Row 5 (outside the region) also stays blank.
+    assert t.grid.rows[4].cells[0].ch == 32
+}
+
+test "private mode toggles the cursor" {
+    let t = Terminal.new(2, 8)
+    assert t.cursor_visible
+    t.feed(b"\x1b[?25l")
+    assert !t.cursor_visible
+    t.feed(b"\x1b[?25h")
+    assert t.cursor_visible
+}
+
+test "insert and delete lines shift only the region" {
+    let t = Terminal.new(4, 8)
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour")
+    t.feed(b"\x1b[2;1H") // row 2
+    t.feed(b"\x1b[L") // insert a blank line at row 2
+    assert t.grid.rows[1].cells[0].ch == 32
+    assert t.grid.rows[2].cells[0].ch == 116 // 't' of "two"
+
+    t.feed(b"\x1b[M") // delete that blank line again
+    assert t.grid.rows[1].cells[0].ch == 116
+}

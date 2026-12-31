@@ -94,6 +94,22 @@ pub fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64 {
     1
 }
 
+/// Cursor position packed as (row << 40) | (col << 8) | visible.
+/// Exported as `littera_vt_cursor` for C/Rust FFI.
+@export("littera_vt_cursor")
+pub fn littera_vt_cursor(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let (row, col, visible) = term.cursor()
+    let vis = if visible { 1u64 } else { 0u64 }
+    std.hot.box_restore<Terminal>(move lease, move term)
+    (row << 40u64) | (col << 8u64) | vis
+}
+
 /// Free a terminal instance. Exported as `littera_vt_free` for C/Rust FFI.
 @export("littera_vt_free")
 pub fn littera_vt_free(handle: u64) {

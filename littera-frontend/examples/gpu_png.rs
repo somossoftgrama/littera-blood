@@ -11,6 +11,8 @@ fn main() {
         println!("no adapter");
         return;
     };
+    let (crow, ccol, cvis) = term.cursor();
+    gpu.set_cursor(if cvis { Some((crow, ccol)) } else { None });
     let (w, h, rgba) = gpu.render_to_rgba(&cells, 40, 8, Theme::default());
     write_png(std::path::Path::new("/tmp/littera-gpu.png"), w, h, &rgba).unwrap();
     println!("wrote /tmp/littera-gpu.png ({w}x{h})");
