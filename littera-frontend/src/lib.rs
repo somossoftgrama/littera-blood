@@ -4,6 +4,7 @@
 //! creates a terminal through the FFI, feeds PTY bytes into it and reads a
 //! flat snapshot of the visible cells to render.
 
+pub mod config;
 pub mod gpu;
 pub mod pty;
 pub mod render;
@@ -23,6 +24,7 @@ extern "C" {
     fn littera_vt_title(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_cwd(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_clipboard(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -146,6 +148,13 @@ impl Terminal {
         let row = (v >> 40) as usize;
         let col = ((v >> 8) & 0xffff_ffff) as usize;
         (row, col, (v & 1) != 0)
+    }
+
+    /// Change how many lines the scrollback keeps.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        let ok = unsafe { littera_vt_set_scrollback(self.handle, lines as u64) };
+        assert_no_trap("littera_vt_set_scrollback");
+        assert_eq!(ok, 1, "blood rejected the scrollback limit");
     }
 
     /// Scroll the viewport into the scrollback; positive looks back.
@@ -341,6 +350,20 @@ mod tests {
         assert_eq!(term.text_range(0, 6, 0, 10), "world");
         assert_eq!(term.text_range(0, 0, 1, 5), "hello world\nsecond");
         assert_eq!(term.text_range(1, 2, 0, 1), "ello world\nsec");
+    }
+
+    #[test]
+    fn scrollback_limit_crosses_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        for _ in 0..30 {
+            term.feed(b"x\r\n");
+        }
+        term.set_scrollback(5);
+        // Scrolling back stops at five lines.
+        assert_eq!(term.scroll(100), 5);
+        term.set_scrollback(0);
+        assert_eq!(term.scroll(0), 0);
     }
 
     #[test]

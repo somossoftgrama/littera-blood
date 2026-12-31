@@ -425,6 +425,29 @@ pub fn Grid.push_history(mut g: Grid, move line: Row) {
     }
 }
 
+/// Change how many lines the scrollback keeps, trimming what no longer fits.
+pub fn Grid.set_hist_limit(mut g: Grid, limit: u64) {
+    g.hist_limit = limit
+    if limit == 0 {
+        g.history.clear()
+        g.view = 0
+        return
+    }
+    if g.history.len() > limit {
+        let drop = g.history.len() - limit
+        let fresh = Vec.new()
+        let i: u64 = 0
+        for row in move std.mem.take(mut g.history) {
+            if i >= drop {
+                fresh.push(move row)
+            }
+            i = i + 1
+        }
+        g.history = fresh
+        if g.view > limit { g.view = limit }
+    }
+}
+
 /// Scroll the viewport into the scrollback. Positive `delta` looks back in time.
 pub fn Grid.scroll_view(mut g: Grid, delta: i64) -> u64 {
     let cur = g.view.to_i64()

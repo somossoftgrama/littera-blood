@@ -76,18 +76,65 @@ pub fn resolve_family(font_system: &FontSystem, requested: &str) -> Option<Strin
     None
 }
 
-/// Background / foreground as RGB triples.
+/// Colors for the terminal, as RGB triples.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub bg: [u8; 3],
     pub fg: [u8; 3],
+    pub cursor: [u8; 3],
+    pub selection: [u8; 3],
 }
 
 impl Default for Theme {
     fn default() -> Theme {
+        // Defaults match the rust build's `littera-config`.
         Theme {
-            bg: [0x0e, 0x11, 0x16],
-            fg: [0xe6, 0xe6, 0xe6],
+            bg: [0x14, 0x14, 0x16],
+            fg: [0xd8, 0xd8, 0xd8],
+            cursor: [0xd8, 0xd8, 0xd8],
+            selection: [0x3a, 0x4a, 0x6a],
+        }
+    }
+}
+
+/// Convert one sRGB channel to linear light (matches `littera-render`).
+pub fn srgb_channel_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A vertex color for the target surface: linear when the surface is sRGB.
+pub fn color_f32(rgb: [u8; 3], srgb_target: bool) -> [f32; 4] {
+    if srgb_target {
+        [
+            srgb_channel_to_linear(rgb[0]),
+            srgb_channel_to_linear(rgb[1]),
+            srgb_channel_to_linear(rgb[2]),
+            1.0,
+        ]
+    } else {
+        [
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+            1.0,
+        ]
+    }
+}
+
+impl Theme {
+    /// Build a theme from the config file, keeping defaults for bad colors.
+    pub fn from_config(cfg: &crate::config::ThemeConfig) -> Theme {
+        let base = Theme::default();
+        Theme {
+            bg: crate::config::parse_color(&cfg.background).unwrap_or(base.bg),
+            fg: crate::config::parse_color(&cfg.foreground).unwrap_or(base.fg),
+            cursor: crate::config::parse_color(&cfg.cursor).unwrap_or(base.cursor),
+            selection: crate::config::parse_color(&cfg.selection).unwrap_or(base.selection),
         }
     }
 }
@@ -374,6 +421,47 @@ mod tests {
         rgba.chunks_exact(4)
             .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2])
             .count()
+    }
+
+    #[test]
+    fn srgb_conversion_round_trips() {
+        for v in [0u8, 1, 20, 64, 128, 200, 255] {
+            let lin = srgb_channel_to_linear(v);
+            let enc = if lin <= 0.0031308 {
+                12.92 * lin
+            } else {
+                1.055 * lin.powf(1.0 / 2.4) - 0.055
+            };
+            assert!(
+                (enc * 255.0 - v as f32).abs() < 1.0,
+                "byte {v} came back as {}",
+                enc * 255.0
+            );
+        }
+    }
+
+    #[test]
+    fn color_f32_only_converts_for_srgb_targets() {
+        assert_eq!(color_f32([255, 255, 255], false), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(color_f32([0, 0, 0], true)[0], 0.0);
+        let mid_linear = color_f32([128, 128, 128], true)[0];
+        assert!(mid_linear < 128.0 / 255.0);
+        assert!((mid_linear - srgb_channel_to_linear(128)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn theme_from_config_reads_the_colors() {
+        let cfg = crate::config::ThemeConfig {
+            foreground: "#ffcc66".into(),
+            background: "#101820".into(),
+            cursor: "#ffcc66".into(),
+            selection: "#3a4a6a".into(),
+            palette: Vec::new(),
+        };
+        let theme = Theme::from_config(&cfg);
+        assert_eq!(theme.fg, [0xff, 0xcc, 0x66]);
+        assert_eq!(theme.bg, [0x10, 0x18, 0x20]);
+        assert_eq!(theme.selection, [0x3a, 0x4a, 0x6a]);
     }
 
     #[test]

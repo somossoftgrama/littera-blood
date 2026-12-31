@@ -10,12 +10,34 @@ use littera_frontend::{window, Runtime, Terminal};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a.as_str()) == Some("--print-config") {
+        let (cfg, warnings) = littera_frontend::config::load_default();
+        let path = littera_frontend::config::default_path();
+        println!(
+            "config: {}",
+            path.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(none)".into())
+        );
+        for w in warnings {
+            println!("warning: {w}");
+        }
+        println!("font.family = {:?}", cfg.font.family);
+        println!("font.size = {}", cfg.font.size);
+        println!("font.line_height = {}", cfg.font.line_height);
+        println!("colors.foreground = {}", cfg.theme.foreground);
+        println!("colors.background = {}", cfg.theme.background);
+        println!("colors.cursor = {}", cfg.theme.cursor);
+        println!("colors.selection = {}", cfg.theme.selection);
+        println!("scrollback = {}", cfg.scrollback);
+        println!("shell = {:?}", cfg.shell);
+        println!("confirm_exit = {}", cfg.confirm_exit);
+        println!("mouse.scroll_multiplier = {}", cfg.mouse.scroll_multiplier);
+        return;
+    }
     if args.first().map(|a| a.as_str()) == Some("--window") {
-        let shell = args
-            .get(1)
-            .cloned()
-            .or_else(|| std::env::var("SHELL").ok())
-            .unwrap_or_else(|| "/bin/sh".to_string());
+        // No shell argument: let the config file (or $SHELL) decide.
+        let shell = args.get(1).cloned().unwrap_or_default();
         if let Err(e) = window::run(&shell) {
             eprintln!("window failed: {e}");
             std::process::exit(1);

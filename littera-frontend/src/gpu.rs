@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::render::{GridRenderer, Theme};
+use crate::render::{color_f32, GridRenderer, Theme};
 use crate::Cell;
 
 const ATLAS_SIZE: u32 = 1024;
@@ -96,6 +96,8 @@ pub struct GpuRenderer {
     raster: GridRenderer,
     cursor: Option<(usize, usize)>,
     selection: Option<(usize, usize, usize, usize)>,
+    /// The surface is an sRGB format, so vertex colors go in linear light.
+    srgb: bool,
 }
 
 impl GpuRenderer {
@@ -246,6 +248,10 @@ impl GpuRenderer {
             raster: GridRenderer::new(family, font_size, scale),
             cursor: None,
             selection: None,
+            srgb: matches!(
+                format,
+                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+            ),
         })
     }
 
@@ -379,18 +385,11 @@ impl GpuRenderer {
         }
         self.upload_atlas_if_dirty();
 
-        let bg = [
-            theme.bg[0] as f32 / 255.0,
-            theme.bg[1] as f32 / 255.0,
-            theme.bg[2] as f32 / 255.0,
-            1.0,
-        ];
-        let fg = [
-            theme.fg[0] as f32 / 255.0,
-            theme.fg[1] as f32 / 255.0,
-            theme.fg[2] as f32 / 255.0,
-            1.0,
-        ];
+        let srgb = self.srgb;
+        let bg = color_f32(theme.bg, srgb);
+        let fg = color_f32(theme.fg, srgb);
+        let selection_color = color_f32(theme.selection, srgb);
+        let cursor_color = color_f32(theme.cursor, srgb);
 
         let screen = (width as f32, height as f32);
         let mut verts: Vec<Vertex> = Vec::with_capacity(cells.len() * 6);
@@ -415,17 +414,26 @@ impl GpuRenderer {
                     None => false,
                 };
                 let is_cursor = self.cursor == Some((row, col)) && !selected;
-                let inverse = (cell.flags & 8) != 0 || is_cursor;
+                let inverse = (cell.flags & 8) != 0;
                 let eff_bg = if inverse { cell.fg } else { cell.bg };
                 let eff_fg = if inverse { cell.bg } else { cell.fg };
 
                 if selected {
-                    // Selection highlight (same tone the rust build uses).
                     push_quad(
                         &mut verts,
                         (x, y, cell_w, cell_h),
                         [white_uv[0], white_uv[1], white_uv[0], white_uv[1]],
-                        [0.149, 0.310, 0.471, 1.0],
+                        selection_color,
+                        2.0,
+                        screen,
+                    );
+                }
+                if is_cursor {
+                    push_quad(
+                        &mut verts,
+                        (x, y, cell_w, cell_h),
+                        [white_uv[0], white_uv[1], white_uv[0], white_uv[1]],
+                        cursor_color,
                         2.0,
                         screen,
                     );
@@ -434,13 +442,7 @@ impl GpuRenderer {
                 // Background: only needed when it differs from the clear color.
                 if eff_bg != 0 || inverse {
                     let color = if eff_bg != 0 {
-                        let c = unpack_rgb(eff_bg);
-                        [
-                            c[0] as f32 / 255.0,
-                            c[1] as f32 / 255.0,
-                            c[2] as f32 / 255.0,
-                            1.0,
-                        ]
+                        color_f32(unpack_rgb(eff_bg), srgb)
                     } else {
                         // Inverse with default background: use the theme foreground.
                         fg
@@ -469,6 +471,8 @@ impl GpuRenderer {
                 let gy = baseline - entry.top;
                 let color = if entry.is_color {
                     [1.0, 1.0, 1.0, 1.0]
+                } else if is_cursor {
+                    bg
                 } else if eff_fg != 0 {
                     let c = unpack_rgb(eff_fg);
                     [

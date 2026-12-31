@@ -9,6 +9,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::config::{self, Config};
 use crate::gpu::GpuRenderer;
 use crate::pty::Pty;
 use crate::render::Theme;
@@ -202,6 +203,8 @@ pub fn encode_key(
 
 struct App {
     shell: String,
+    settings: Config,
+    theme: Theme,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
@@ -244,7 +247,8 @@ impl App {
 
     /// Spawn a shell in a new tab with its own Blood terminal and PTY bridge.
     fn spawn_tab(&mut self, cols: usize, rows: usize) -> Option<Tab> {
-        let term = Terminal::new(rows, cols);
+        let mut term = Terminal::new(rows, cols);
+        term.set_scrollback(self.settings.scrollback);
         let mut pty = Pty::spawn(&self.shell, cols as u16, rows as u16).ok()?;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -293,7 +297,7 @@ impl App {
 
     /// Quit, asking for a second press when shells are still running.
     fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
-        if self.any_running() {
+        if self.settings.confirm_exit && self.any_running() {
             let now = Instant::now();
             if let Some(at) = self.pending_exit {
                 if now.duration_since(at) <= Duration::from_secs(3) {
@@ -631,7 +635,7 @@ impl App {
             &cells,
             cols,
             total_rows,
-            Theme::default(),
+            self.theme,
         );
         if let Some(gpu) = self.gpu.as_ref() {
             gpu.queue().present(frame);
@@ -680,11 +684,18 @@ impl ApplicationHandler<UserEvent> for App {
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
+        // Prefer an sRGB target: the renderer converts colors to linear light
+        // for it, which matches the rust build's output on every backend.
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| *f == wgpu::TextureFormat::Rgba8Unorm)
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                )
+            })
             .unwrap_or(caps.formats[0]);
         let Some(mut surface_config) =
             surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -700,8 +711,8 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(gpu) = GpuRenderer::from_device(
             device,
             queue,
-            "",
-            14.0,
+            self.settings.font.requested_family(),
+            self.settings.font.size,
             window.scale_factor() as f32,
             format,
         ) else {
@@ -771,8 +782,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let mult = self.settings.mouse.scroll_multiplier.max(1) as f32;
                 let lines = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i64,
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => (y * mult).round() as i64,
                     winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as i64,
                 };
                 if lines != 0 {
@@ -897,8 +909,23 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         .build()
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let proxy = event_loop.create_proxy();
+    let (cfg, warnings) = config::load_default();
+    for warning in &warnings {
+        eprintln!("{warning}");
+    }
+    let theme = Theme::from_config(&cfg.theme);
+    let shell = if shell.is_empty() {
+        cfg.shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    } else {
+        shell.to_string()
+    };
     let mut app = App {
-        shell: shell.to_string(),
+        shell,
+        settings: cfg,
+        theme,
         proxy,
         window: None,
         surface: None,

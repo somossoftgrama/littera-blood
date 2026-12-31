@@ -217,6 +217,11 @@ pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], cou
 }
 
 /// Switch to the alternate screen, stashing the visible rows and cursor.
+/// Set the scrollback line limit.
+pub fn Terminal.set_scrollback(mut t: Terminal, limit: u64) {
+    t.grid.set_hist_limit(limit)
+}
+
 /// Scroll the viewport into the scrollback (positive looks back).
 pub fn Terminal.scroll(mut t: Terminal, delta: i64) -> u64 {
     t.grid.scroll_view(delta)

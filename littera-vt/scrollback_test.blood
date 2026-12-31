@@ -60,3 +60,18 @@ test "history respects the configured limit" {
     }
     assert t.grid.history.len() <= 1000
 }
+
+test "scrollback limit can be changed and trims old lines" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"a\r\nb\r\nc\r\nd\r\ne")
+    let before = t.grid.history.len()
+    assert before > 2
+    t.set_scrollback(2)
+    assert t.grid.history.len() == 2
+    // The newest two history lines are kept ('b' then 'c').
+    assert t.grid.history[0].cells[0].ch == 98 // 'b'
+    assert t.grid.history[1].cells[0].ch == 99 // 'c'
+    // Zero clears the scrollback entirely.
+    t.set_scrollback(0)
+    assert t.grid.history.len() == 0
+}

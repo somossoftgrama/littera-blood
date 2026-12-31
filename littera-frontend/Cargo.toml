@@ -13,6 +13,8 @@ cosmic-text = { version = "0.19", default-features = false, features = ["std", "
 png = "0.18"
 portable-pty = "0.9"
 arboard = "3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
