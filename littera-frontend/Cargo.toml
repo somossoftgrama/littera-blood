@@ -3,6 +3,10 @@ name = "littera-frontend"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "littera"
+path = "src/main.rs"
+
 [dependencies]
 winit = "0.30"
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }

@@ -1,9 +1,4 @@
-.blood/
-*.exe
-*.dll
-*.pdb
-*.lib
-*.exp
-*.o
-*.obj
-/littera_vt
+dist/
+littera-frontend/target/
+littera-vt/liblittera_vt.a
+target/

@@ -1,0 +1,157 @@
+name: CI
+
+# Blood tests, Rust tests and release packaging for littera on Blood.
+# Only first-party actions plus actions/cache and actions/upload-artifact.
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  blood:
+    name: blood tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check
+        run: |
+          cd littera-vt
+          blood check
+
+      - name: Test
+        run: |
+          cd littera-vt
+          blood test
+
+  rust:
+    name: rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            littera-frontend/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('littera-frontend/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Build core
+        run: ./scripts/build-core.sh linux-x64
+
+      - name: Format check
+        run: |
+          cd littera-frontend
+          cargo fmt --all --check
+
+      - name: Test
+        env:
+          LITTERA_VT_DIR: ${{ github.workspace }}/dist/core/linux-x64
+        run: |
+          cd littera-frontend
+          cargo test
+
+  package:
+    name: package (${{ matrix.name }})
+    needs: [blood, rust]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+          - name: macos-arm64
+            os: macos-15
+            triple: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.triple }}"
+          rustc --version
+
+      - name: Package
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            bash scripts/package-macos.sh
+          else
+            bash scripts/package-linux.sh "${TRIPLE}"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: littera-blood-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.dmg
+          if-no-files-found: error
