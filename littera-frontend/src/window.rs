@@ -1,7 +1,8 @@
 //! Live window: winit event loop, wgpu surface, PTY and the blood core.
 
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -44,6 +45,7 @@ pub enum TabAction {
     MoveRight,
     SearchForward,
     SearchBackward,
+    Hints,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -112,6 +114,7 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
         Key::Character(s) if s.eq_ignore_ascii_case("b") && ctrl_shift => {
             Some(TabAction::SearchBackward)
         }
+        Key::Character(s) if s.eq_ignore_ascii_case("o") && ctrl_shift => Some(TabAction::Hints),
         _ => None,
     }
 }
@@ -157,6 +160,83 @@ fn open_url(uri: &str) {
     #[cfg(not(any(target_os = "macos", windows)))]
     let mut command = std::process::Command::new("xdg-open");
     let _ = command.arg(uri).spawn();
+}
+
+/// A jump target found on screen for hint mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hint {
+    pub label: char,
+    pub text: String,
+    /// Row within the terminal grid (bar excluded), and inclusive char columns.
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// True when a token looks like something worth opening or copying.
+pub fn classify_hint(token: &str) -> Option<&'static str> {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        Some("url")
+    } else if lower.starts_with("ftp://") {
+        Some("url")
+    } else if token.starts_with('/') || token.starts_with("~/") || token.starts_with("./") {
+        Some("path")
+    } else {
+        None
+    }
+}
+
+/// Scan visible lines for hints, labelling them from `alphabet` in order.
+pub fn scan_hints(lines: &[String], alphabet: &str, limit: usize) -> Vec<Hint> {
+    let mut hints = Vec::new();
+    let labels: Vec<char> = alphabet.chars().collect();
+    if labels.is_empty() {
+        return hints;
+    }
+    for (row, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() && hints.len() < limit {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let mut s = start;
+            let mut e = i; // exclusive
+                           // Trim wrapping punctuation so "(https://x)" and "path," still match.
+            while e > s && ".,;:!?)]}>\"'".contains(chars[e - 1]) {
+                e -= 1;
+            }
+            while s < e && "([{<\"'".contains(chars[s]) {
+                s += 1;
+            }
+            if e <= s {
+                continue;
+            }
+            let token: String = chars[s..e].iter().collect();
+            if classify_hint(&token).is_none() {
+                continue;
+            }
+            let label = labels[hints.len() % labels.len()];
+            hints.push(Hint {
+                label,
+                text: token,
+                row,
+                start: s,
+                end: e - 1,
+            });
+        }
+        if hints.len() >= limit {
+            break;
+        }
+    }
+    hints
 }
 
 /// Word around `col` (inclusive character columns). A word is any run of
@@ -461,6 +541,12 @@ struct App {
     search_match: Option<(usize, usize)>,
     /// Last click (time, grid cell, count) for double and triple clicks.
     click_info: Option<(Instant, (usize, usize), u8)>,
+    /// Hints overlay: candidates and the query typed so far.
+    hints: Option<(Vec<Hint>, String)>,
+    /// Config file being watched for hot reload.
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
+    last_config_check: Instant,
     /// Link under the pointer, echoed in the window title.
     hovered_link: Option<String>,
     /// Cursor blink phase and the deadline of the next toggle.
@@ -889,6 +975,150 @@ impl App {
         let text = self.visible_line_text(at.0)?;
         let (start, end) = line_range(&text)?;
         Some(((at.0, start), (at.0, end)))
+    }
+
+    /// Re-read the config file when its mtime changed.
+    fn check_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if mtime == self.config_mtime {
+            return;
+        }
+        self.config_mtime = mtime;
+        match config::load(&path) {
+            Ok(cfg) => self.apply_config(cfg),
+            Err(message) => eprintln!("littera: config: {message}"),
+        }
+    }
+
+    /// Apply a freshly loaded config to the live window.
+    fn apply_config(&mut self, cfg: Config) {
+        self.settings = cfg;
+        self.theme = Theme::from_config(&self.settings.theme);
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_padding(
+                self.settings.window.padding_x * scale,
+                self.settings.window.padding_y * scale,
+            );
+            gpu.set_cursor_style(cursor_style_from(&self.settings.cursor.style));
+        }
+        let family = self.settings.font.requested_family().to_string();
+        let size = self.settings.font.size;
+        self.font_size = size;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_font(&family, size, scale);
+        }
+        let limit = self.settings.scrollback;
+        for tab in self.tabs.iter_mut() {
+            tab.term.set_scrollback(limit);
+        }
+        self.sync_grid_size();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Collect hints from the visible rows and show the prompt.
+    fn open_hints(&mut self) {
+        if self.hints.is_some() {
+            self.close_hints();
+            return;
+        }
+        let rows = self.active_tab().map(|t| t.term.rows()).unwrap_or(0);
+        let bar = self.bar_rows();
+        let mut lines = Vec::with_capacity(rows);
+        for r in 0..rows {
+            lines.push(self.visible_line_text(r + bar).unwrap_or_default());
+        }
+        let found = scan_hints(&lines, "abcdefghijklmnopqrstuvwxyz", 26);
+        if found.is_empty() {
+            if let Some(window) = self.window.as_ref() {
+                window.set_title("No hints on screen");
+            }
+            return;
+        }
+        let summary: Vec<String> = found
+            .iter()
+            .map(|h| {
+                let short: String = h.text.chars().take(28).collect();
+                format!("{}={}", h.label, short)
+            })
+            .collect();
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(&format!("Hints: {}", summary.join(" ")));
+        }
+        self.hints = Some((found, String::new()));
+    }
+
+    fn close_hints(&mut self) {
+        self.hints = None;
+        self.window_title.clear();
+        self.sync_window_title();
+    }
+
+    /// Activate a hint: URLs open, anything else is copied. Shift selects the
+    /// span instead and Ctrl copies it, like the rust build.
+    fn run_hint(&mut self, hint: Hint) {
+        let shift = self.mods.shift_key();
+        let ctrl_or_cmd = self.mods.control_key() || self.mods.super_key();
+        if shift {
+            let bar = self.bar_rows();
+            self.selection = Some(((hint.row + bar, hint.start), (hint.row + bar, hint.end)));
+            if self.settings.selection.save_to_clipboard {
+                self.copy_selection();
+            }
+        } else if ctrl_or_cmd || classify_hint(&hint.text) != Some("url") {
+            if let Some(cb) = self.clipboard.as_mut() {
+                let _ = cb.set_text(hint.text.clone());
+            }
+        } else {
+            open_url(&hint.text);
+        }
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Keys while the hints overlay is open; returns true when consumed.
+    fn handle_hint_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.hints.is_none() {
+            return false;
+        }
+        if ev.state != ElementState::Pressed {
+            return true;
+        }
+        if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) {
+            self.close_hints();
+            return true;
+        }
+        if let Key::Character(s) = &ev.logical_key {
+            if let Some(ch) = s.chars().next() {
+                if ch.is_ascii_alphabetic() {
+                    let lower = ch.to_ascii_lowercase();
+                    let taken = self.hints.take();
+                    if let Some((hints, typed)) = taken {
+                        if let Some(hint) = hints.iter().find(|h| h.label == lower).cloned() {
+                            self.close_hints();
+                            self.run_hint(hint);
+                            return true;
+                        }
+                        // No label matched: keep the overlay and remember the key.
+                        self.hints = Some((hints, format!("{typed}{lower}")));
+                    }
+                    return true;
+                }
+            }
+        }
+        true
     }
 
     /// Open the search prompt (incremental search over the scrollback).
@@ -1349,22 +1579,40 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.settings.cursor.blink || self.tabs.is_empty() {
+        let now = Instant::now();
+        // Hot reload: look at the config file at most every 500 ms.
+        if self.config_path.is_some()
+            && now.duration_since(self.last_config_check) >= Duration::from_millis(500)
+        {
+            self.last_config_check = now;
+            self.check_config();
+        }
+        if self.tabs.is_empty() {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
             return;
         }
-        let now = Instant::now();
-        let next = self.blink_next.unwrap_or(now + Duration::from_millis(500));
-        if now >= next {
-            self.blink_on = !self.blink_on;
-            let deadline = now + Duration::from_millis(500);
-            self.blink_next = Some(deadline);
-            if let Some(window) = self.window.as_ref() {
-                window.request_redraw();
+        let mut next: Option<Instant> = None;
+        if self.settings.cursor.blink {
+            let deadline = self.blink_next.unwrap_or(now + Duration::from_millis(500));
+            if now >= deadline {
+                self.blink_on = !self.blink_on;
+                let tick = now + Duration::from_millis(500);
+                self.blink_next = Some(tick);
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+                next = Some(tick);
+            } else {
+                next = Some(deadline);
             }
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
-        } else {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
+        }
+        if self.config_path.is_some() {
+            let check = self.last_config_check + Duration::from_millis(500);
+            next = Some(next.map_or(check, |n| n.min(check)));
+        }
+        match next {
+            Some(t) => event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(t)),
+            None => event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait),
         }
     }
 
@@ -1556,6 +1804,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if self.handle_hint_key(&key_event) {
+                    return;
+                }
                 if self.handle_search_key(&key_event) {
                     return;
                 }
@@ -1583,6 +1834,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 return;
                             }
                             TabAction::Rename => self.open_rename(),
+                            TabAction::Hints => self.open_hints(),
                             TabAction::SearchForward => self.open_search(true),
                             TabAction::SearchBackward => self.open_search(false),
                             TabAction::MoveLeft => self.move_tab(-1),
@@ -1701,6 +1953,10 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         search_forward: true,
         search_match: None,
         click_info: None,
+        hints: None,
+        config_path: config::default_path(),
+        config_mtime: None,
+        last_config_check: Instant::now(),
         hovered_link: None,
         blink_on: true,
         blink_next: None,
@@ -1909,6 +2165,59 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn hints_scan_urls_and_paths_with_labels() {
+        let lines: Vec<String> = [
+            "see https://softgrama.com/docs for info",
+            "open /tmp/littera.log, or ~/notes.txt",
+            "plain words only here",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let hints = scan_hints(&lines, "abcdefghijklmnopqrstuvwxyz", 26);
+        assert_eq!(hints.len(), 3);
+        assert_eq!(hints[0].label, 'a');
+        assert_eq!(hints[0].text, "https://softgrama.com/docs");
+        assert_eq!(hints[0].row, 0);
+        assert_eq!(hints[0].start, 4);
+        // The comma after the log path is trimmed.
+        assert_eq!(hints[1].text, "/tmp/littera.log");
+        assert_eq!(hints[1].label, 'b');
+        assert_eq!(hints[2].text, "~/notes.txt");
+        assert_eq!(hints[2].row, 1);
+    }
+
+    #[test]
+    fn hints_drop_wrapping_punctuation() {
+        let lines = vec!["(https://a.test/x) and \"mailto:a@b.c\"".to_string()];
+        let hints = scan_hints(&lines, "abc", 26);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].text, "https://a.test/x");
+        assert_eq!(hints[1].text, "mailto:a@b.c");
+    }
+
+    #[test]
+    fn hints_respect_the_label_alphabet_length() {
+        let lines = vec!["/a /b /c /d".to_string()];
+        let hints = scan_hints(&lines, "abc", 26);
+        assert_eq!(hints.len(), 4);
+        // Labels repeat when there are more hints than letters.
+        assert_eq!(hints[3].label, 'a');
+        assert!(classify_hint("/etc/hosts") == Some("path"));
+        assert!(classify_hint("https://x") == Some("url"));
+        assert!(classify_hint("word") == None);
+    }
+
+    #[test]
+    fn hints_shortcut_maps_to_hints() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            tab_shortcut(&Key::Character("o".into()), ctrl_shift),
+            Some(TabAction::Hints)
+        );
     }
 
     #[test]

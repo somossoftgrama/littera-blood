@@ -76,6 +76,10 @@ means "pick the platform default".
 | Fullscreen | F11 | F11 |
 | Move tab left / right | Ctrl+Shift+Alt+Left / Right | Ctrl+Shift+Alt+Left / Right |
 | Search scrollback | Cmd+F / Ctrl+Shift+F | Ctrl+Shift+F (next) / Ctrl+Shift+B (previous) |
+| Hints (open URLs, copy paths) | Ctrl+Shift+O | Ctrl+Shift+O |
+
+The config file is watched: editing it applies the new font, colours, padding,
+cursor and scrollback without restarting.
 
 Clicking a tab switches to it and clicking its `x` closes it. Closing the window
 or the last tab while a shell is still running asks for a second press within

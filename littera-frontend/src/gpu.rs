@@ -321,9 +321,19 @@ impl GpuRenderer {
 
     /// Change the font size, rebuilding the raster metrics and the glyph atlas.
     pub fn set_font_size(&mut self, font_size: f32, scale: f32) {
-        if (font_size - self.font_size).abs() < f32::EPSILON && (scale - self.scale).abs() < 1e-6 {
+        let family = self.font_family.clone();
+        self.set_font(&family, font_size, scale);
+    }
+
+    /// Change family and size, rebuilding the raster metrics and glyph atlas.
+    pub fn set_font(&mut self, family: &str, font_size: f32, scale: f32) {
+        if family == self.font_family
+            && (font_size - self.font_size).abs() < f32::EPSILON
+            && (scale - self.scale).abs() < 1e-6
+        {
             return;
         }
+        self.font_family = family.to_string();
         self.font_size = font_size;
         self.scale = scale;
         self.raster = GridRenderer::new(&self.font_family, font_size, scale);
