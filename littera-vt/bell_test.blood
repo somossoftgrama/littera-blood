@@ -1,0 +1,34 @@
+namespace littera_vt
+
+test "bel increments the bell counter" {
+    let t = Terminal.new(2, 8)
+    assert t.bell_count() == 0
+    t.feed(b"a\x07b\x07")
+    assert t.bell_count() == 2
+}
+
+test "bracketed paste mode follows private mode 2004" {
+    let t = Terminal.new(2, 8)
+    assert !t.bracketed_paste_on()
+    t.feed(b"\x1b[?2004h")
+    assert t.bracketed_paste_on()
+    t.feed(b"\x1b[?2004l")
+    assert !t.bracketed_paste_on()
+}
+
+test "osc 9 stores a notification" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]9;build finished\x07")
+    let text = t.take_notify()
+    assert text.len() == 14
+    assert text[0] == 98 // 'b'
+    assert t.take_notify().len() == 0
+}
+
+test "osc 777 keeps the body of the notification" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]777;notify;Build;all green\x07")
+    let text = t.take_notify()
+    assert text.len() == 9
+    assert text[0] == 97 // 'a'
+}

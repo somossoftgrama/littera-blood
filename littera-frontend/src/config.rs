@@ -94,6 +94,27 @@ impl Default for CursorConfig {
     }
 }
 
+/// Bell behaviour, mirroring `littera-config`'s `[bell]` table.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BellConfig {
+    /// Shell command run when the bell rings; None disables it.
+    pub command: Option<String>,
+    /// Visual bell flash duration in milliseconds; 0 disables the flash.
+    pub duration_ms: u64,
+    pub color: String,
+}
+
+impl Default for BellConfig {
+    fn default() -> BellConfig {
+        BellConfig {
+            command: None,
+            duration_ms: 0,
+            color: "#ffffff".into(),
+        }
+    }
+}
+
 /// Selection behaviour, mirroring `littera-config`'s `[selection]` table.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -136,6 +157,7 @@ pub struct Config {
     /// Lines scrolled per wheel notch.
     pub mouse: MouseConfig,
     pub selection: SelectionConfig,
+    pub bell: BellConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -166,6 +188,7 @@ impl Default for Config {
             term: "xterm-256color".into(),
             mouse: MouseConfig::default(),
             selection: SelectionConfig::default(),
+            bell: BellConfig::default(),
         }
     }
 }
@@ -353,6 +376,20 @@ mod tests {
         assert_eq!(cfg.font.line_height, 1.25);
         assert_eq!(cfg.theme.background, "#141416");
         assert_eq!(cfg.scrollback, 10_000);
+    }
+
+    #[test]
+    fn bell_table_is_parsed_with_defaults() {
+        let cfg = parse("").unwrap();
+        assert_eq!(cfg.bell.duration_ms, 0);
+        assert_eq!(cfg.bell.color, "#ffffff");
+        assert!(cfg.bell.command.is_none());
+        let custom =
+            parse("[bell]\ncommand = \"paplay x.wav\"\nduration_ms = 120\ncolor = \"#ff0000\"\n")
+                .unwrap();
+        assert_eq!(custom.bell.command.as_deref(), Some("paplay x.wav"));
+        assert_eq!(custom.bell.duration_ms, 120);
+        assert_eq!(custom.bell.color, "#ff0000");
     }
 
     #[test]

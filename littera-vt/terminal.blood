@@ -40,6 +40,12 @@ pub struct Terminal {
     current_link: u16,
     /// Live 256-color palette (OSC 4 can rewrite entries).
     palette: Vec<u32>,
+    /// Count of BEL bytes seen (the host turns a change into bell behaviour).
+    bell: u32,
+    /// Pending OSC 9/777 notification text, taken by the host.
+    notify: Vec<u8>,
+    /// `?2004h` bracketed paste mode.
+    bracketed_paste: bool,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -66,12 +72,32 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         links: Vec.new(),
         current_link: 0,
         palette: build_palette(),
+        bell: 0,
+        notify: Vec.new(),
+        bracketed_paste: false,
     }
 }
 
 /// Mouse reporting state: (mode, sgr_encoding).
 pub fn Terminal.mouse(t: Terminal) -> (u16, bool) {
     (t.mouse_mode, t.mouse_sgr)
+}
+
+/// Bell count so far.
+pub fn Terminal.bell_count(t: Terminal) -> u32 {
+    t.bell
+}
+
+/// True when the program enabled bracketed paste (`?2004h`).
+pub fn Terminal.bracketed_paste_on(t: Terminal) -> bool {
+    t.bracketed_paste
+}
+
+/// Take the pending OSC 9/777 notification text, clearing it.
+pub fn Terminal.take_notify(mut t: Terminal) -> Vec<u8> {
+    let out = t.notify.clone()
+    t.notify.clear()
+    out
 }
 
 /// Cursor position and visibility as (row, col, visible).
@@ -148,7 +174,12 @@ pub fn Terminal.feed_byte(mut t: Terminal, b: u8) {
                 t.grid.view_reset()
                 t.grid.print_styled(ch, t.fg, t.bg, t.flags, t.current_link)
             },
-            Action.Execute { b } => t.grid.execute(b),
+            Action.Execute { b } => {
+                if b == 7 {
+                    t.bell = t.bell.wrapping_add(1)
+                }
+                t.grid.execute(b)
+            },
             Action.CsiDispatch { action, params, count, private_marker } => {
                 if private_marker == 0 {
                     if action == 109 { // 'm' -> SGR
@@ -243,6 +274,8 @@ pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], cou
         } else if m == 1015 {
             // urxvt encoding: treat like plain reporting without SGR.
             t.mouse_sgr = false
+        } else if m == 2004 {
+            t.bracketed_paste = enable
         } else if m == 1048 {
             if enable { t.save_cursor() } else { t.restore_cursor() }
         }
@@ -395,6 +428,18 @@ pub fn Terminal.osc(mut t: Terminal, buffer: Vec<u8>) {
         t.title = rest
     } else if num == 7 {
         t.cwd = strip_file_url(rest)
+    } else if num == 9 {
+        // 9;text: iTerm2 style notification.
+        t.notify = rest
+    } else if num == 777 {
+        // 777;notify;title;body: urxvt style; keep the body (or the title).
+        let first = find_byte(rest, 0, 59)
+        let second = if first < rest.len() { find_byte(rest, first + 1, 59) } else { rest.len() }
+        if second < rest.len() {
+            t.notify = rest.slice(second + 1, rest.len())
+        } else if first < rest.len() {
+            t.notify = rest.slice(first + 1, rest.len())
+        }
     } else if num == 4 {
         t.apply_osc4(rest)
     } else if num == 104 {

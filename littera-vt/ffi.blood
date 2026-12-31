@@ -265,6 +265,50 @@ pub fn littera_vt_link_at(handle: u64, row: u64, col: u64) -> u64 {
     id
 }
 
+/// Bell count so far. Exported as `littera_vt_bell`.
+@export("littera_vt_bell")
+pub fn littera_vt_bell(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let count = term.bell_count()
+    std.hot.box_restore<Terminal>(move lease, move term)
+    count
+}
+
+/// 1 when bracketed paste is on. Exported as `littera_vt_bracketed_paste`.
+@export("littera_vt_bracketed_paste")
+pub fn littera_vt_bracketed_paste(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let on = term.bracketed_paste_on()
+    std.hot.box_restore<Terminal>(move lease, move term)
+    if on { 1 } else { 0 }
+}
+
+/// Take the pending OSC 9/777 notification into `out`.
+/// Exported as `littera_vt_notify`.
+@export("littera_vt_notify")
+pub fn littera_vt_notify(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let text = term.take_notify()
+    let n = copy_into(mut out, text)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    n
+}
+
 /// Take a pending OSC 52 query flag (1 when the program asked for the
 /// clipboard). Exported as `littera_vt_clipboard_query`.
 @export("littera_vt_clipboard_query")

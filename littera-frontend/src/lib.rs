@@ -32,6 +32,9 @@ extern "C" {
     fn littera_vt_line_count(handle: u64) -> u64;
     fn littera_vt_line_text(handle: u64, line: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_reveal(handle: u64, line: u64) -> u64;
+    fn littera_vt_bell(handle: u64) -> u32;
+    fn littera_vt_bracketed_paste(handle: u64) -> u64;
+    fn littera_vt_notify(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -213,6 +216,26 @@ impl Terminal {
         assert_no_trap("littera_vt_link");
         buf.truncate(n);
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// How many BEL bytes the program has sent so far.
+    pub fn bell(&self) -> u32 {
+        let n = unsafe { littera_vt_bell(self.handle) };
+        assert_no_trap("littera_vt_bell");
+        n
+    }
+
+    /// True when the program enabled bracketed paste (`?2004h`).
+    pub fn bracketed_paste(&self) -> bool {
+        let on = unsafe { littera_vt_bracketed_paste(self.handle) };
+        assert_no_trap("littera_vt_bracketed_paste");
+        on == 1
+    }
+
+    /// Pending OSC 9/777 notification text, cleared after reading.
+    pub fn take_notify(&self) -> String {
+        let bytes = self.read_bytes(littera_vt_notify, "littera_vt_notify");
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Lines addressable for search: scrollback first, then the visible rows.
@@ -489,6 +512,21 @@ mod tests {
         // Revealing an old line scrolls back; revealing a screen line returns live.
         assert!(term.reveal(0) > 0);
         assert_eq!(term.reveal(count - 1), 0);
+    }
+
+    #[test]
+    fn bell_paste_mode_and_notify_cross_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        assert_eq!(term.bell(), 0);
+        term.feed(b"\x07\x07");
+        assert_eq!(term.bell(), 2);
+        assert!(!term.bracketed_paste());
+        term.feed(b"\x1b[?2004h");
+        assert!(term.bracketed_paste());
+        term.feed(b"\x1b]9;done\x07");
+        assert_eq!(term.take_notify(), "done");
+        assert!(term.take_notify().is_empty());
     }
 
     #[test]

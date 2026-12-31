@@ -30,6 +30,8 @@ struct Tab {
     manual_title: bool,
     /// The shell exited; the tab holds its last screen.
     exited: bool,
+    /// Last bell count seen, so new rings are detected.
+    bell_seen: u32,
 }
 
 /// Tab-level shortcuts, kept pure so they can be tested.
@@ -162,6 +164,38 @@ fn open_url(uri: &str) {
     #[cfg(not(any(target_os = "macos", windows)))]
     let mut command = std::process::Command::new("xdg-open");
     let _ = command.arg(uri).spawn();
+}
+
+/// Drop C0 (except TAB, LF, CR), DEL and C1 control characters from a paste.
+pub fn sanitize_paste(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            (cp == 0x09 || cp == 0x0a || cp == 0x0d)
+                || !(cp <= 0x1f || cp == 0x7f || (0x80..=0x9f).contains(&cp))
+        })
+        .collect()
+}
+
+/// True when pasting without bracketed paste could run commands on its own.
+pub fn paste_needs_confirm(text: &str) -> bool {
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    trimmed.contains('\n') || trimmed.contains('\r')
+}
+
+/// Mix the bell colour into the background for the visual flash.
+pub fn flash_bg(bg: [u8; 3], bell: [u8; 3]) -> [u8; 3] {
+    let t = 0.35f32;
+    let mix = |a: u8, b: u8| -> u8 {
+        (a as f32 * (1.0 - t) + b as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        mix(bg[0], bell[0]),
+        mix(bg[1], bell[1]),
+        mix(bg[2], bell[2]),
+    ]
 }
 
 /// Vi mode selection kind.
@@ -732,6 +766,14 @@ struct App {
     hints: Option<(Vec<Hint>, String)>,
     /// Vi mode keyboard cursor, when active.
     vi: Option<ViState>,
+    /// Visual bell flash deadline and the rate limit for the bell command.
+    bell_until: Option<Instant>,
+    last_bell_cmd: Option<Instant>,
+    /// OSC 9/777 notification shown in the title until this instant.
+    notify_until: Option<Instant>,
+    notify_text: Option<String>,
+    /// Multiline paste waiting for a y/N confirmation.
+    pending_paste: Option<String>,
     /// Config file being watched for hot reload.
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
@@ -814,6 +856,7 @@ impl App {
             title: "shell".to_string(),
             manual_title: false,
             exited: false,
+            bell_seen: 0,
         })
     }
 
@@ -1027,11 +1070,69 @@ impl App {
         let Some(cb) = self.clipboard.as_mut() else {
             return;
         };
-        if let Ok(text) = cb.get_text() {
+        let Ok(raw) = cb.get_text() else {
+            return;
+        };
+        let clean = sanitize_paste(&raw);
+        if clean.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .active_tab()
+            .map(|t| t.term.bracketed_paste())
+            .unwrap_or(false);
+        if bracketed {
+            let mut payload = Vec::with_capacity(clean.len() + 12);
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(clean.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
             if let Some(tab) = self.active_tab() {
-                tab.pty.write(text.as_bytes());
+                tab.pty.write(&payload);
+            }
+        } else if paste_needs_confirm(&clean) {
+            let lines = clean.lines().count();
+            self.pending_paste = Some(clean);
+            if let Some(window) = self.window.as_ref() {
+                window.set_title(&format!(
+                    "Paste {lines} lines without bracketed paste? (y/N)"
+                ));
+            }
+        } else if let Some(tab) = self.active_tab() {
+            tab.pty.write(clean.as_bytes());
+        }
+    }
+
+    /// Keys while a multiline paste waits for confirmation.
+    fn handle_paste_confirm(&mut self, ev: &KeyEvent) -> bool {
+        let Some(pending) = self.pending_paste.take() else {
+            return false;
+        };
+        if ev.state != ElementState::Pressed {
+            // Put the pending paste back and keep waiting.
+            self.pending_paste = Some(pending);
+            return true;
+        }
+        let accept = !self.mods.control_key()
+            && !self.mods.alt_key()
+            && !self.mods.super_key()
+            && matches!(
+                &ev.logical_key,
+                Key::Character(s) if s.eq_ignore_ascii_case("y")
+            )
+            || matches!(ev.logical_key, Key::Named(NamedKey::Enter));
+        let accept =
+            accept && !self.mods.control_key() && !self.mods.alt_key() && !self.mods.super_key();
+        if accept {
+            if let Some(tab) = self.active_tab() {
+                tab.pty.write(pending.as_bytes());
             }
         }
+        self.window_title.clear();
+        self.sync_window_title();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+        true
     }
 
     /// URI of the hyperlink under a window cell, if any.
@@ -1164,6 +1265,67 @@ impl App {
         let text = self.visible_line_text(at.0)?;
         let (start, end) = line_range(&text)?;
         Some(((at.0, start), (at.0, end)))
+    }
+
+    /// Run the configured bell command in the background (rate limited).
+    fn run_bell_command(&mut self, notify: Option<&str>) {
+        let now = Instant::now();
+        if self
+            .last_bell_cmd
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
+        {
+            return;
+        }
+        let Some(cmd) = self.settings.bell.command.clone() else {
+            return;
+        };
+        if cmd.trim().is_empty() {
+            return;
+        }
+        self.last_bell_cmd = Some(now);
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &cmd]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &cmd]);
+            c
+        };
+        if let Some(text) = notify {
+            command.env("LITTERA_NOTIFY", text);
+        }
+        let _ = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    /// Ring the bell: optional command plus the visual flash.
+    fn ring_bell(&mut self) {
+        self.run_bell_command(None);
+        let ms = self.settings.bell.duration_ms;
+        if ms > 0 {
+            self.bell_until = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Show an OSC 9/777 notification in the title for three seconds.
+    fn show_notification(&mut self, text: &str) {
+        self.notify_text = Some(text.to_string());
+        self.notify_until = Some(Instant::now() + Duration::from_secs(3));
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(text);
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        self.run_bell_command(Some(text));
     }
 
     /// Re-read the config file when its mtime changed.
@@ -1887,6 +2049,15 @@ impl App {
         } else {
             None
         });
+        // Visual bell: mix the bell colour into the background while it lasts.
+        let mut theme = self.theme;
+        if let Some(until) = self.bell_until {
+            if Instant::now() < until {
+                let bell_colour =
+                    config::parse_color(&self.settings.bell.color).unwrap_or([255, 255, 255]);
+                theme.bg = flash_bg(theme.bg, bell_colour);
+            }
+        }
         gpu.render_to_view(
             &view,
             config.width,
@@ -1894,7 +2065,7 @@ impl App {
             &cells,
             cols,
             total_rows,
-            self.theme,
+            theme,
         );
         if let Some(gpu) = self.gpu.as_ref() {
             gpu.queue().present(frame);
@@ -2015,6 +2186,8 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Output { tab, bytes } => {
                 let mut touched_active = false;
+                let mut rang = false;
+                let mut notification: Option<String> = None;
                 if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == tab) {
                     slot.term.feed(&bytes);
                     // Keep the tab label in sync with the title the shell set.
@@ -2022,8 +2195,23 @@ impl ApplicationHandler<UserEvent> for App {
                     if !reported.is_empty() && !slot.manual_title {
                         slot.title = reported;
                     }
+                    let bells = slot.term.bell();
+                    if bells != slot.bell_seen {
+                        slot.bell_seen = bells;
+                        rang = true;
+                    }
+                    let note = slot.term.take_notify();
+                    if !note.is_empty() {
+                        notification = Some(note);
+                    }
                     touched_active =
                         slot.id == self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
+                }
+                if rang {
+                    self.ring_bell();
+                }
+                if let Some(note) = notification {
+                    self.show_notification(&note);
                 }
                 if touched_active {
                     self.sync_window_title();
@@ -2069,6 +2257,29 @@ impl ApplicationHandler<UserEvent> for App {
         if self.config_path.is_some() {
             let check = self.last_config_check + Duration::from_millis(500);
             next = Some(next.map_or(check, |n| n.min(check)));
+        }
+        if let Some(until) = self.bell_until {
+            if now >= until {
+                self.bell_until = None;
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            } else {
+                next = Some(next.map_or(until, |n| n.min(until)));
+            }
+        }
+        if let Some(until) = self.notify_until {
+            if now >= until {
+                self.notify_until = None;
+                self.notify_text = None;
+                self.window_title.clear();
+                self.sync_window_title();
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            } else {
+                next = Some(next.map_or(until, |n| n.min(until)));
+            }
         }
         match next {
             Some(t) => event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(t)),
@@ -2264,6 +2475,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if self.handle_paste_confirm(&key_event) {
+                    return;
+                }
                 if self.handle_vi_key(&key_event) {
                     return;
                 }
@@ -2425,6 +2639,11 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         click_info: None,
         hints: None,
         vi: None,
+        bell_until: None,
+        last_bell_cmd: None,
+        notify_until: None,
+        notify_text: None,
+        pending_paste: None,
         config_path: config::default_path(),
         config_mtime: None,
         last_config_check: Instant::now(),
@@ -2636,6 +2855,31 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn paste_sanitising_drops_control_characters() {
+        // ESC and BEL are dropped, tabs and newlines survive.
+        assert_eq!(sanitize_paste("a\x1bb\x07c\nd\te"), "abc\nd\te");
+        assert_eq!(sanitize_paste("\x7f\u{9b}ok"), "ok");
+        assert_eq!(sanitize_paste(""), "");
+    }
+
+    #[test]
+    fn multiline_paste_needs_confirmation() {
+        assert!(!paste_needs_confirm("one line"));
+        assert!(!paste_needs_confirm("one line\n"));
+        assert!(!paste_needs_confirm("one line\n\n"));
+        assert!(paste_needs_confirm("two\nlines"));
+        assert!(paste_needs_confirm("two\rlines"));
+    }
+
+    #[test]
+    fn bell_flash_mixes_colour_into_the_background() {
+        // 35% of white over black is roughly 89.
+        assert_eq!(flash_bg([0, 0, 0], [255, 255, 255]), [89, 89, 89]);
+        // Same colour twice stays put.
+        assert_eq!(flash_bg([20, 20, 22], [20, 20, 22]), [20, 20, 22]);
     }
 
     #[test]

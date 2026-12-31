@@ -82,6 +82,12 @@ means "pick the platform default".
 The config file is watched: editing it applies the new font, colours, padding,
 cursor and scrollback without restarting.
 
+Bells (`\a`) and OSC 9/777 notifications follow the `[bell]` table: an optional
+command runs (rate limited, with `LITTERA_NOTIFY` for notifications) and
+`duration_ms` flashes the background with `bell.color`. Multiline pastes go
+through bracketed paste when the program enabled `?2004h`, and otherwise ask
+for confirmation first.
+
 Vi mode moves a keyboard cursor over the screen and scrollback: `h j k l` move,
 `w b e` skip words, `0 ^ $` go to the line edges, `gg` / `G` to the top and
 bottom, `H M L` to the viewport, `u d` half a page, `v` and `V` start a
