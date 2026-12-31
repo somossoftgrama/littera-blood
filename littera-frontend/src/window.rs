@@ -93,6 +93,27 @@ pub fn encode_mouse(code: u8, col: usize, row: usize, release: bool, sgr: bool) 
     }
 }
 
+/// Schemes that open without asking; anything else is ignored.
+pub fn link_allowed(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+/// Ask the OS to open a URI in the user's browser.
+fn open_url(uri: &str) {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut command = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = std::process::Command::new("xdg-open");
+    let _ = command.arg(uri).spawn();
+}
+
 /// OSC 52 policy: may programs set the clipboard?
 pub fn osc52_write_allowed(policy: &str) -> bool {
     policy != "disabled"
@@ -194,6 +215,7 @@ pub fn tab_bar_row(titles: &[String], active: usize, cols: usize) -> Vec<Cell> {
             fg: FG_IDLE,
             bg: BG_IDLE,
             flags: 0,
+            link: 0,
         })
         .collect();
     for (i, title) in titles.iter().enumerate() {
@@ -292,6 +314,8 @@ struct App {
     pending_exit: Option<Instant>,
     /// Button held during a reported drag (xterm button code).
     held_button: Option<u8>,
+    /// Link under the pointer, echoed in the window title.
+    hovered_link: Option<String>,
     /// Cursor blink phase and the deadline of the next toggle.
     blink_on: bool,
     blink_next: Option<Instant>,
@@ -583,6 +607,45 @@ impl App {
             if let Some(tab) = self.active_tab() {
                 tab.pty.write(text.as_bytes());
             }
+        }
+    }
+
+    /// URI of the hyperlink under a window cell, if any.
+    fn link_at_cell(&self, row: usize, col: usize) -> Option<String> {
+        let shift = self.bar_rows();
+        if row < shift {
+            return None;
+        }
+        let tab = self.active_tab()?;
+        let id = tab.term.link_at(row - shift, col);
+        if id == 0 {
+            return None;
+        }
+        let uri = tab.term.link(id);
+        if uri.is_empty() {
+            None
+        } else {
+            Some(uri)
+        }
+    }
+
+    /// Show the hovered link in the window title, or restore the normal one.
+    fn sync_hover_link(&mut self) {
+        let (x, y) = self.cursor_pos;
+        let hovered = self
+            .cell_at(x, y)
+            .and_then(|(row, col)| self.link_at_cell(row, col));
+        if hovered == self.hovered_link {
+            return;
+        }
+        self.hovered_link = hovered;
+        if let Some(uri) = &self.hovered_link {
+            if let Some(window) = self.window.as_ref() {
+                window.set_title(&format!("{uri} (Ctrl+click to open)"));
+            }
+        } else {
+            self.window_title.clear();
+            self.sync_window_title();
         }
     }
 
@@ -967,6 +1030,18 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // Ctrl/Cmd + click follows an OSC 8 hyperlink.
+                if button == winit::event::MouseButton::Left
+                    && state == ElementState::Pressed
+                    && (self.mods.super_key() || self.mods.control_key())
+                {
+                    if let Some(uri) = self.hovered_link.clone() {
+                        if link_allowed(&uri) {
+                            open_url(&uri);
+                        }
+                        return;
+                    }
+                }
                 // Programs that asked for mouse reporting get the click first.
                 let code = match button {
                     winit::event::MouseButton::Left => Some(0u8),
@@ -1024,6 +1099,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
+                self.sync_hover_link();
                 let (mode, _) = self.mouse_state();
                 if mode == 1002 || mode == 1003 {
                     if let Some(button) = self.held_button {
@@ -1138,6 +1214,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         rename: None,
         pending_exit: None,
         held_button: None,
+        hovered_link: None,
         blink_on: true,
         blink_next: None,
     };
@@ -1180,6 +1257,16 @@ mod tests {
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(encode_key(&key("c"), None, true, ctrl), Some(vec![0x03]));
         assert_eq!(encode_key(&key("d"), None, true, ctrl), Some(vec![0x04]));
+    }
+
+    #[test]
+    fn only_web_and_mail_schemes_open() {
+        assert!(link_allowed("https://softgrama.com"));
+        assert!(link_allowed("http://localhost:8080/x"));
+        assert!(link_allowed("mailto:rafael@softgrama.com"));
+        assert!(!link_allowed("file:///etc/passwd"));
+        assert!(!link_allowed("javascript:alert(1)"));
+        assert!(!link_allowed("  "));
     }
 
     #[test]
@@ -1233,6 +1320,38 @@ mod tests {
         let far = encode_mouse(0, 500, 500, false, false);
         assert_eq!(far[4], 255);
         assert_eq!(far[5], 255);
+    }
+
+    #[test]
+    fn osc8_hyperlink_from_a_real_program_reaches_the_grid() {
+        if cfg!(windows) {
+            return;
+        }
+        let _rt = Runtime::enter();
+        let mut pty = match Pty::spawn_with_args(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf '\\033]8;;https://softgrama.com\\033\\\\click\\033]8;;\\033\\\\'",
+            ],
+            30,
+            4,
+        ) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let rx = pty.take_output().unwrap();
+        let mut term = Terminal::new(4, 30);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && term.link_at(0, 0) == 0 {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+                term.feed(&chunk);
+            }
+        }
+        let id = term.link_at(0, 0);
+        assert!(id > 0, "expected a hyperlink on the first cell");
+        assert_eq!(term.link(id), "https://softgrama.com");
+        assert_eq!(term.render()[0].trim_end(), "click");
     }
 
     #[test]

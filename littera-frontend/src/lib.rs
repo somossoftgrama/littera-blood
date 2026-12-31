@@ -27,6 +27,8 @@ extern "C" {
     fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64;
     fn littera_vt_mouse(handle: u64) -> u64;
     fn littera_vt_clipboard_query(handle: u64) -> u64;
+    fn littera_vt_link(handle: u64, id: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_link_at(handle: u64, row: u64, col: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -84,6 +86,8 @@ pub struct Cell {
     pub fg: u32,
     pub bg: u32,
     pub flags: u16,
+    /// OSC 8 hyperlink id (0 = none).
+    pub link: u16,
 }
 
 impl Cell {
@@ -93,6 +97,7 @@ impl Cell {
             fg: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
             bg: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
             flags: u16::from_le_bytes([b[12], b[13]]),
+            link: u16::from_le_bytes([b[14], b[15]]),
         }
     }
 }
@@ -191,6 +196,27 @@ impl Terminal {
     pub fn cwd(&self) -> String {
         let bytes = self.read_bytes(littera_vt_cwd, "littera_vt_cwd");
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// URI of an OSC 8 hyperlink id, empty when unknown.
+    pub fn link(&self, id: u16) -> String {
+        if id == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; 2048];
+        let n =
+            unsafe { littera_vt_link(self.handle, id as u64, buf.as_mut_ptr(), buf.len() as u64) }
+                as usize;
+        assert_no_trap("littera_vt_link");
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Hyperlink id at a cell, 0 when the cell has none.
+    pub fn link_at(&self, row: usize, col: usize) -> u16 {
+        let id = unsafe { littera_vt_link_at(self.handle, row as u64, col as u64) };
+        assert_no_trap("littera_vt_link_at");
+        id as u16
     }
 
     /// True when the program asked for the clipboard (OSC 52 query).
@@ -402,6 +428,23 @@ mod tests {
         assert!(term.take_clipboard_query());
         assert!(!term.take_clipboard_query());
         assert!(term.take_clipboard().is_empty());
+    }
+
+    #[test]
+    fn hyperlinks_cross_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 20);
+        term.feed(b"\x1b]8;;https://softgrama.com\x1b\\hi\x1b]8;;\x1b\\");
+        let cells = term.snapshot();
+        let id = cells[0].link;
+        assert!(id > 0, "first cell should carry a link id");
+        assert_eq!(term.link(id), "https://softgrama.com");
+        assert_eq!(term.link(0), "");
+        // Cells after the closing sequence have no link.
+        assert_eq!(cells[2].link, 0);
+        // The per-cell lookup agrees with the snapshot.
+        assert_eq!(term.link_at(0, 0), id);
+        assert_eq!(term.link_at(0, 5), 0);
     }
 
     #[test]

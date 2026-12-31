@@ -2,5 +2,5 @@ Package {
     name: "littera_vt"
     version: "0.1.0"
     entry: "littera_vt.main"
-    ffi: .Some { value: Ffi { symbols: ["littera_vt_feed", "littera_vt_new", "littera_vt_snapshot", "littera_vt_free", "littera_vt_resize", "littera_vt_cursor", "littera_vt_scroll", "littera_vt_title", "littera_vt_cwd", "littera_vt_clipboard", "littera_vt_text", "littera_vt_set_scrollback", "littera_vt_mouse", "littera_vt_clipboard_query"] } }
+    ffi: .Some { value: Ffi { symbols: ["littera_vt_feed", "littera_vt_new", "littera_vt_snapshot", "littera_vt_free", "littera_vt_resize", "littera_vt_cursor", "littera_vt_scroll", "littera_vt_title", "littera_vt_cwd", "littera_vt_clipboard", "littera_vt_text", "littera_vt_set_scrollback", "littera_vt_mouse", "littera_vt_clipboard_query", "littera_vt_link", "littera_vt_link_at"] } }
 }

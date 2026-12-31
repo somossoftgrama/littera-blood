@@ -508,7 +508,8 @@ mod tests {
                 ch: 32,
                 fg: 0,
                 bg: 0,
-                flags: 0
+                flags: 0,
+                link: 0,
             };
             4 * 8
         ];
@@ -530,7 +531,8 @@ mod tests {
                 ch: 32,
                 fg: 0,
                 bg: 0,
-                flags: 0
+                flags: 0,
+                link: 0,
             };
             4 * 8
         ];

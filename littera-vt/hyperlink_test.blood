@@ -1,0 +1,38 @@
+namespace littera_vt
+
+test "osc 8 sets the link id on the cells it prints" {
+    let t = Terminal.new(2, 20)
+    t.feed(b"\x1b]8;;https://softgrama.com\x1b\\link\x1b]8;;\x1b\\ plain")
+    // The word "link" carries the hyperlink id.
+    let c = t.grid.visible_cell(0, 0)
+    assert c.link > 0
+    let uri = t.link_uri(c.link)
+    assert uri.len() == 21
+    assert uri[0] == 104 // 'h'
+    // The space after the hyperlink has no link.
+    let plain = t.grid.visible_cell(0, 5)
+    assert plain.link == 0
+}
+
+test "osc 8 reuses ids for the same uri" {
+    let t = Terminal.new(2, 20)
+    t.feed(b"\x1b]8;;https://a.test\x1b\\one\x1b]8;;\x1b\\ ")
+    t.feed(b"\x1b]8;;https://a.test\x1b\\two\x1b]8;;\x1b\\")
+    let first = t.grid.visible_cell(0, 0).link
+    let second = t.grid.visible_cell(0, 4).link
+    assert first > 0
+    assert first == second
+}
+
+test "osc 8 empty uri ends the hyperlink" {
+    let t = Terminal.new(2, 20)
+    t.feed(b"\x1b]8;;https://x.test\x1b\\a\x1b]8;;\x1b\\b")
+    assert t.grid.visible_cell(0, 0).link > 0
+    assert t.grid.visible_cell(0, 1).link == 0
+}
+
+test "link uri lookup rejects unknown ids" {
+    let t = Terminal.new(2, 8)
+    assert t.link_uri(0).len() == 0
+    assert t.link_uri(99).len() == 0
+}

@@ -14,14 +14,16 @@ pub struct Cell {
     fg: u32,
     bg: u32,
     flags: u16,
+    /// OSC 8 hyperlink id (0 = none) into the terminal's link table.
+    link: u16,
 }
 
 pub fn Cell.blank() -> Cell {
-    Cell { ch: 32, fg: 0, bg: 0, flags: 0 } // 32 is space ' '
+    Cell { ch: 32, fg: 0, bg: 0, flags: 0, link: 0 } // 32 is space ' '
 }
 
 pub fn Cell.new(ch: u32, fg: u32, bg: u32) -> Cell {
-    Cell { ch: ch, fg: fg, bg: bg, flags: 0 }
+    Cell { ch: ch, fg: fg, bg: bg, flags: 0, link: 0 }
 }
 
 /// A row of terminal cells.
@@ -135,7 +137,7 @@ pub fn Grid.snapshot_bytes(g: Grid, mut out: [u8]) -> u64 {
 }
 
 /// Print a character with explicit colors and flags, advancing the cursor.
-pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
+pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16, link: u16) {
     let wide = is_wide(ch)
     // A wide character needs two free cells; wrap early when only one is left.
     if g.cursor_col >= g.cols || (wide && g.cursor_col + 1 >= g.cols) {
@@ -154,10 +156,10 @@ pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
     let row_idx = g.cursor_row
     let col_idx = g.cursor_col
     let extra = if wide { FLAG_WIDE } else { 0u16 }
-    g.rows[row_idx].cells[col_idx] = Cell { ch: ch, fg: fg, bg: bg, flags: flags | extra }
+    g.rows[row_idx].cells[col_idx] = Cell { ch: ch, fg: fg, bg: bg, flags: flags | extra, link: link }
     if wide && col_idx + 1 < g.cols {
         // Right half of the wide glyph: marked by ch == 0.
-        g.rows[row_idx].cells[col_idx + 1] = Cell { ch: 0, fg: fg, bg: bg, flags: flags }
+        g.rows[row_idx].cells[col_idx + 1] = Cell { ch: 0, fg: fg, bg: bg, flags: flags, link: link }
         g.cursor_col = g.cursor_col + 2
     } else {
         g.cursor_col = g.cursor_col + 1

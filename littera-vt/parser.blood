@@ -19,6 +19,8 @@ pub struct Parser {
     private_marker: u8,
     intermediate: u8,
     osc_buffer: Vec<u8>,
+    /// True while an OSC is open and an ESC arrived looking for the ST (`ESC \\`).
+    osc_open: bool,
 }
 
 pub fn Parser.new() -> Parser {
@@ -29,6 +31,7 @@ pub fn Parser.new() -> Parser {
         private_marker: 0,
         intermediate: 0,
         osc_buffer: Vec.new(),
+        osc_open: false,
     }
 }
 
@@ -66,6 +69,12 @@ fn Parser.ground_action(mut p: Parser, b: u8) -> Action {
 }
 
 fn Parser.escape_action(mut p: Parser, b: u8) -> Action {
+    if p.osc_open && b == 0x5c { // ST closing an OSC
+        p.osc_open = false
+        p.state = State.Ground
+        return Action.OscDispatch { buffer: p.osc_buffer.clone() }
+    }
+    p.osc_open = false
     if b == 0x5b { // '['
         p.clear_params()
         p.state = State.CsiEntry
@@ -125,7 +134,8 @@ fn Parser.osc_string_action(mut p: Parser, b: u8) -> Action {
     if b == 0x07 { // BEL
         p.state = State.Ground
         Action.OscDispatch { buffer: p.osc_buffer.clone() }
-    } else if b == 0x1b { // ESC
+    } else if b == 0x1b { // ESC, possibly the start of ST (ESC \\)
+        p.osc_open = true
         p.state = State.Escape
         Action.None
     } else if b >= 0x20 {

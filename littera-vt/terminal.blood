@@ -34,6 +34,10 @@ pub struct Terminal {
     mouse_wheel: bool,
     /// An OSC 52 read query ("?") is waiting for the host to answer.
     clipboard_query: bool,
+    /// OSC 8 hyperlink table; index 0 is "no link".
+    links: Vec<Vec<u8>>,
+    /// Hyperlink id applied to newly printed cells (0 = none).
+    current_link: u16,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -57,6 +61,8 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         mouse_sgr: false,
         mouse_wheel: false,
         clipboard_query: false,
+        links: Vec.new(),
+        current_link: 0,
     }
 }
 
@@ -93,7 +99,7 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
                     let cp = t.pending_ch
                     t.pending_ch = 0
                     t.grid.view_reset()
-                    t.grid.print_styled(cp, t.fg, t.bg, t.flags)
+                    t.grid.print_styled(cp, t.fg, t.bg, t.flags, t.current_link)
                 }
             } else {
                 // Broken sequence: emit the replacement character and
@@ -101,7 +107,7 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
                 t.pending_need = 0
                 t.pending_ch = 0
                 t.grid.view_reset()
-                t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags)
+                t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags, t.current_link)
                 t.feed_byte(b)
             }
             continue
@@ -124,7 +130,7 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
         if b >= 0x80 {
             // Stray continuation or 0xF5..0xFF: replacement character.
             t.grid.view_reset()
-            t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags)
+            t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags, t.current_link)
             continue
         }
         t.feed_byte(b)
@@ -137,7 +143,7 @@ pub fn Terminal.feed_byte(mut t: Terminal, b: u8) {
         match action {
             Action.Print { ch } => {
                 t.grid.view_reset()
-                t.grid.print_styled(ch, t.fg, t.bg, t.flags)
+                t.grid.print_styled(ch, t.fg, t.bg, t.flags, t.current_link)
             },
             Action.Execute { b } => t.grid.execute(b),
             Action.CsiDispatch { action, params, count, private_marker } => {
@@ -321,6 +327,19 @@ pub fn Terminal.osc(mut t: Terminal, buffer: Vec<u8>) {
         t.title = rest
     } else if num == 7 {
         t.cwd = strip_file_url(rest)
+    } else if num == 8 {
+        // 8;params;URI: an empty URI closes the hyperlink.
+        let sep2 = find_byte(rest, 0, 59)
+        let uri = if sep2 < rest.len() {
+            rest.slice(sep2 + 1, rest.len())
+        } else {
+            Vec.new()
+        }
+        if uri.len() == 0 {
+            t.current_link = 0
+        } else {
+            t.current_link = t.link_id(move uri)
+        }
     } else if num == 52 {
         // 52;c;<base64>: selection then payload. A payload of "?" asks the
         // host to send the clipboard back.
@@ -388,6 +407,42 @@ pub fn Terminal.title(t: Terminal) -> Vec<u8> {
 /// Current working directory reported by OSC 7.
 pub fn Terminal.cwd(t: Terminal) -> Vec<u8> {
     t.cwd.clone()
+}
+
+/// Find or register a hyperlink URI, returning its id (1-based).
+pub fn Terminal.link_id(mut t: Terminal, move uri: Vec<u8>) -> u16 {
+    let len = t.links.len()
+    if len == 0 {
+        t.links.push(Vec.new()) // id 0 is reserved for "no link"
+    }
+    let i: u64 = 1
+    while i < t.links.len() {
+        let existing = t.links[i]
+        if existing.len() == uri.len() {
+            let same = true
+            let k: u64 = 0
+            while k < existing.len() {
+                if existing[k] != uri[k] { same = false }
+                k = k + 1
+            }
+            if same { return i.to_u16() }
+        }
+        i = i + 1
+    }
+    if t.links.len() >= 65535 {
+        return 0
+    }
+    t.links.push(move uri)
+    (t.links.len() - 1).to_u16()
+}
+
+/// Copy the URI for a hyperlink id. Empty when the id is unknown.
+pub fn Terminal.link_uri(t: Terminal, id: u16) -> Vec<u8> {
+    let idx = id.to_u64()
+    if idx == 0 || idx >= t.links.len() {
+        return Vec.new()
+    }
+    t.links[idx].clone()
 }
 
 /// True when the program asked for the clipboard (OSC 52 query).
