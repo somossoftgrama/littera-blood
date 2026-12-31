@@ -100,12 +100,16 @@ impl Default for CursorConfig {
 pub struct SelectionConfig {
     /// Copy to the clipboard as soon as a selection is finished.
     pub save_to_clipboard: bool,
+    /// Characters that split words on double click.
+    pub semantic_escape_chars: String,
 }
 
 impl Default for SelectionConfig {
     fn default() -> SelectionConfig {
         SelectionConfig {
             save_to_clipboard: false,
+            // Same default as the rust build.
+            semantic_escape_chars: ",|`\\\"' ()[]{}<>\t".into(),
         }
     }
 }
@@ -356,6 +360,11 @@ mod tests {
         assert!(!parse("").unwrap().selection.save_to_clipboard);
         let cfg = parse("[selection]\nsave_to_clipboard = true\n").unwrap();
         assert!(cfg.selection.save_to_clipboard);
+        // The word separators default to the rust build's set.
+        assert!(cfg.selection.semantic_escape_chars.contains(','));
+        assert!(cfg.selection.semantic_escape_chars.contains('('));
+        let custom = parse("[selection]\nsemantic_escape_chars = \" ,\"\n").unwrap();
+        assert_eq!(custom.selection.semantic_escape_chars, " ,");
     }
 
     #[test]

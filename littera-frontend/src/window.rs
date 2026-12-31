@@ -159,6 +159,38 @@ fn open_url(uri: &str) {
     let _ = command.arg(uri).spawn();
 }
 
+/// Word around `col` (inclusive character columns). A word is any run of
+/// characters that is not in `escape_chars`, not whitespace and not a control.
+pub fn word_range(text: &str, col: usize, escape_chars: &str) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let col = col.min(chars.len() - 1);
+    let is_word = |c: char| !escape_chars.contains(c) && !c.is_whitespace() && !c.is_control();
+    if !is_word(chars[col]) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < chars.len() && is_word(chars[end + 1]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+/// Whole line range for triple click: column 0 to the last non-blank char.
+pub fn line_range(text: &str) -> Option<(usize, usize)> {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some((0, trimmed.chars().count() - 1))
+}
+
 /// Byte offset of the `col`-th character of `text`.
 fn char_to_byte(text: &str, col: usize) -> usize {
     text.char_indices()
@@ -427,6 +459,8 @@ struct App {
     search_forward: bool,
     /// Where the last match starts (line, char column).
     search_match: Option<(usize, usize)>,
+    /// Last click (time, grid cell, count) for double and triple clicks.
+    click_info: Option<(Instant, (usize, usize), u8)>,
     /// Link under the pointer, echoed in the window title.
     hovered_link: Option<String>,
     /// Cursor blink phase and the deadline of the next toggle.
@@ -815,6 +849,46 @@ impl App {
         self.tabs.swap(self.active, target);
         self.active = target;
         self.selection = None;
+    }
+
+    /// Text of the visible line at a window row (tab bar aware).
+    fn visible_line_text(&mut self, window_row: usize) -> Option<String> {
+        let shift = self.bar_rows();
+        if window_row < shift {
+            return None;
+        }
+        let tab = self.tabs.get_mut(self.active)?;
+        let rows = tab.term.rows();
+        let count = tab.term.line_count();
+        let hist = count.saturating_sub(rows);
+        let view = tab.term.scroll(0);
+        let start = hist.saturating_sub(view);
+        let line = start + (window_row - shift);
+        if line >= count {
+            return None;
+        }
+        Some(tab.term.line_text(line))
+    }
+
+    /// Selection for a double click at this window cell.
+    fn word_selection_at(
+        &mut self,
+        at: (usize, usize),
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let escape = self.settings.selection.semantic_escape_chars.clone();
+        let text = self.visible_line_text(at.0)?;
+        let (start, end) = word_range(&text, at.1, &escape)?;
+        Some(((at.0, start), (at.0, end)))
+    }
+
+    /// Selection for a triple click at this window cell.
+    fn line_selection_at(
+        &mut self,
+        at: (usize, usize),
+    ) -> Option<((usize, usize), (usize, usize))> {
+        let text = self.visible_line_text(at.0)?;
+        let (start, end) = line_range(&text)?;
+        Some(((at.0, start), (at.0, end)))
     }
 
     /// Open the search prompt (incremental search over the scrollback).
@@ -1360,6 +1434,24 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 }
+                if state == ElementState::Pressed {
+                    match button {
+                        winit::event::MouseButton::Middle => {
+                            self.paste_clipboard();
+                            return;
+                        }
+                        winit::event::MouseButton::Right => {
+                            // Right click copies a live selection, else pastes.
+                            if self.selection.is_some() {
+                                self.copy_selection();
+                            } else {
+                                self.paste_clipboard();
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if button == winit::event::MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
@@ -1390,8 +1482,39 @@ impl ApplicationHandler<UserEvent> for App {
                                     }
                                 }
                             } else if let Some(cell) = self.cell_at(x, y) {
-                                self.selection = Some((cell, cell));
-                                self.dragging = true;
+                                // Count rapid clicks on the same cell: 1 drag,
+                                // 2 word, 3 line, like the rust build.
+                                let now = Instant::now();
+                                let count = match self.click_info {
+                                    Some((t, p, c))
+                                        if now.duration_since(t) < Duration::from_millis(350)
+                                            && p == cell =>
+                                    {
+                                        (c % 3) + 1
+                                    }
+                                    _ => 1,
+                                };
+                                self.click_info = Some((now, cell, count));
+                                match count {
+                                    1 => {
+                                        self.selection = Some((cell, cell));
+                                        self.dragging = true;
+                                    }
+                                    2 => {
+                                        self.dragging = false;
+                                        self.selection = self.word_selection_at(cell);
+                                        if self.settings.selection.save_to_clipboard {
+                                            self.copy_selection();
+                                        }
+                                    }
+                                    _ => {
+                                        self.dragging = false;
+                                        self.selection = self.line_selection_at(cell);
+                                        if self.settings.selection.save_to_clipboard {
+                                            self.copy_selection();
+                                        }
+                                    }
+                                }
                             }
                         }
                         ElementState::Released => {
@@ -1577,6 +1700,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         search: None,
         search_forward: true,
         search_match: None,
+        click_info: None,
         hovered_link: None,
         blink_on: true,
         blink_next: None,
@@ -1785,6 +1909,36 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn word_range_selects_paths_and_stops_at_separators() {
+        let esc = ",|`\"' ()[]{}<>\t";
+        // A path is one word: '/' and '.' are not separators.
+        assert_eq!(word_range("echo /tmp/file.txt", 7, esc), Some((5, 17)));
+        // Parentheses and commas split words.
+        assert_eq!(word_range("foo(bar, baz)", 4, esc), Some((4, 6)));
+        assert_eq!(word_range("foo(bar, baz)", 11, esc), Some((9, 11)));
+        // Clicking a separator selects nothing.
+        assert_eq!(word_range("foo(bar", 3, esc), None);
+        // Empty line and out-of-range columns are safe.
+        assert_eq!(word_range("", 0, esc), None);
+        assert_eq!(word_range("abc", 99, esc), Some((0, 2)));
+    }
+
+    #[test]
+    fn word_range_counts_columns_in_chars() {
+        let esc = " ";
+        // "ñ" is one char (two bytes) but one column.
+        assert_eq!(word_range("ñandu beta", 2, esc), Some((0, 4)));
+        assert_eq!(word_range("ñandu beta", 7, esc), Some((6, 9)));
+    }
+
+    #[test]
+    fn line_range_covers_up_to_the_last_visible_char() {
+        assert_eq!(line_range("hello world   "), Some((0, 10)));
+        assert_eq!(line_range("   "), None);
+        assert_eq!(line_range(""), None);
     }
 
     #[test]
