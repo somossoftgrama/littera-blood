@@ -464,6 +464,12 @@ pub fn Grid.scroll_view(mut g: Grid, delta: i64) -> u64 {
     g.view
 }
 
+/// Set the viewport offset directly (0 = live output, larger = further back).
+pub fn Grid.set_view(mut g: Grid, view: u64) {
+    let total = g.history.len()
+    g.view = if view > total { total } else { view }
+}
+
 /// Snap the viewport back to live output.
 pub fn Grid.view_reset(mut g: Grid) {
     g.view = 0

@@ -1,0 +1,63 @@
+namespace littera_vt
+
+test "line count covers history plus screen" {
+    let handle = littera_vt_new(3, 10)
+    let msg = b"a\r\nb\r\nc\r\nd\r\ne"
+    littera_vt_feed(handle, msg, 13)
+    let count = littera_vt_line_count(handle)
+    assert count >= 5
+    // Joining every line gives the five lines in order.
+    let saw = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        let buf = Vec.filled<u8>(256, 0)
+        let n = littera_vt_line_text(handle, i, mut buf.view_of_mut())
+        let text = buf.slice(0, n)
+        for b in text {
+            saw.push(b)
+        }
+        saw.push(124) // '|'
+        i = i + 1
+    }
+    let hay = saw.slice(0, saw.len())
+    // Every line shows up in order, followed by our separator.
+    assert contains_pair(hay, 97, 124)
+    assert contains_pair(hay, 98, 124)
+    assert contains_pair(hay, 99, 124)
+    assert contains_pair(hay, 100, 124)
+    assert contains_pair(hay, 101, 124)
+    littera_vt_free(handle)
+}
+
+fn contains_pair(hay: Vec<u8>, a: u8, b: u8) -> bool {
+    let i: u64 = 0
+    while i + 1 < hay.len() {
+        if hay[i] == a && hay[i + 1] == b { return true }
+        i = i + 1
+    }
+    false
+}
+
+test "line text trims trailing blanks" {
+    let handle = littera_vt_new(2, 12)
+    littera_vt_feed(handle, b"hi", 2)
+    let buf = Vec.filled<u8>(64, 0)
+    let n = littera_vt_line_text(handle, 0, mut buf.view_of_mut())
+    assert n == 2
+    assert buf[0] == 104
+    littera_vt_free(handle)
+}
+
+test "reveal scrolls back to a history line and resets for screen lines" {
+    let handle = littera_vt_new(2, 8)
+    let msg = b"1\r\n2\r\n3\r\n4\r\n5\r\n6"
+    littera_vt_feed(handle, msg, 11)
+    let count = littera_vt_line_count(handle)
+    // Line 0 is the oldest history line: revealing it scrolls the view.
+    let view = littera_vt_reveal(handle, 0)
+    assert view > 0
+    // A screen line snaps back to live output.
+    let live = littera_vt_reveal(handle, count - 1)
+    assert live == 0
+    littera_vt_free(handle)
+}

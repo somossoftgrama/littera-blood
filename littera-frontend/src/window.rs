@@ -42,6 +42,8 @@ pub enum TabAction {
     Rename,
     MoveLeft,
     MoveRight,
+    SearchForward,
+    SearchBackward,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -60,6 +62,7 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
     let cmd = mods.super_key();
     let ctrl = mods.control_key();
     let shift = mods.shift_key();
+    let ctrl_shift = ctrl && shift;
     match logical_key {
         Key::Character(s) if s.eq_ignore_ascii_case("t") && (cmd || (ctrl && shift)) => {
             Some(TabAction::New)
@@ -103,6 +106,12 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
             Some(TabAction::ClearHistory)
         }
         Key::Named(NamedKey::F11) => Some(TabAction::ToggleFullscreen),
+        Key::Character(s) if s.eq_ignore_ascii_case("f") && (ctrl_shift || cmd) => {
+            Some(TabAction::SearchForward)
+        }
+        Key::Character(s) if s.eq_ignore_ascii_case("b") && ctrl_shift => {
+            Some(TabAction::SearchBackward)
+        }
         _ => None,
     }
 }
@@ -148,6 +157,66 @@ fn open_url(uri: &str) {
     #[cfg(not(any(target_os = "macos", windows)))]
     let mut command = std::process::Command::new("xdg-open");
     let _ = command.arg(uri).spawn();
+}
+
+/// Byte offset of the `col`-th character of `text`.
+fn char_to_byte(text: &str, col: usize) -> usize {
+    text.char_indices()
+        .nth(col)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+/// Find `query` (ASCII case-insensitive) in `lines`, starting at `from` and
+/// wrapping around. Returns the (line, char column) of the match.
+pub fn find_in_lines(
+    lines: &[String],
+    query: &str,
+    from: (usize, usize),
+    forward: bool,
+) -> Option<(usize, usize)> {
+    if query.is_empty() || lines.is_empty() {
+        return None;
+    }
+    let needle = query.to_ascii_lowercase();
+    let n = lines.len();
+    let lowered: Vec<String> = lines.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let start_line = from.0 % n;
+    if forward {
+        for step in 0..n {
+            let idx = (start_line + step) % n;
+            let line = &lowered[idx];
+            let start_byte = if step == 0 {
+                char_to_byte(&lines[idx], from.1)
+            } else {
+                0
+            };
+            if start_byte <= line.len() {
+                if let Some(pos) = line[start_byte..].find(&needle) {
+                    let byte = start_byte + pos;
+                    let col = lines[idx][..byte].chars().count();
+                    return Some((idx, col));
+                }
+            }
+        }
+    } else {
+        for step in 0..n {
+            let idx = (start_line + n - step) % n;
+            let line = &lowered[idx];
+            let limit = if step == 0 {
+                char_to_byte(&lines[idx], from.1)
+            } else {
+                line.len()
+            };
+            let limit = limit.min(line.len());
+            if let Some(pos) = line[..limit].rfind(&needle) {
+                let byte = pos;
+                let col = lines[idx][..byte].chars().count();
+                return Some((idx, col));
+            }
+        }
+    }
+    None
 }
 
 /// OSC 52 policy: may programs set the clipboard?
@@ -352,6 +421,12 @@ struct App {
     held_button: Option<u8>,
     /// Logical font size in use (config value, then zoomed with the keyboard).
     font_size: f32,
+    /// Open search prompt: the query being typed.
+    search: Option<String>,
+    /// Direction of the next match jump.
+    search_forward: bool,
+    /// Where the last match starts (line, char column).
+    search_match: Option<(usize, usize)>,
     /// Link under the pointer, echoed in the window title.
     hovered_link: Option<String>,
     /// Cursor blink phase and the deadline of the next toggle.
@@ -740,6 +815,130 @@ impl App {
         self.tabs.swap(self.active, target);
         self.active = target;
         self.selection = None;
+    }
+
+    /// Open the search prompt (incremental search over the scrollback).
+    fn open_search(&mut self, forward: bool) {
+        self.search = Some(String::new());
+        self.search_forward = forward;
+        self.search_match = None;
+        if let Some(window) = self.window.as_ref() {
+            window.set_title("Search: ");
+        }
+    }
+
+    fn close_search(&mut self) {
+        self.search = None;
+        self.search_match = None;
+        self.selection = None;
+        self.window_title.clear();
+        self.sync_window_title();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Run the current query, optionally moving to the next match.
+    fn run_search(&mut self, forward: bool) {
+        let Some(query) = self.search.clone() else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let len = query.chars().count().max(1);
+        let found = {
+            let Some(tab) = self.active_tab() else {
+                return;
+            };
+            let count = tab.term.line_count();
+            let lines: Vec<String> = (0..count).map(|i| tab.term.line_text(i)).collect();
+            let rows = tab.term.rows();
+            let hist = count.saturating_sub(rows);
+            // Start after/before the current match, or from the ends.
+            let from = match self.search_match {
+                Some((line, col)) => {
+                    if forward {
+                        (line, col + len - 1)
+                    } else {
+                        (line, col.saturating_sub(1))
+                    }
+                }
+                None => {
+                    if forward {
+                        (hist.saturating_add(rows).saturating_sub(1), 0)
+                    } else {
+                        (0, 0)
+                    }
+                }
+            };
+            find_in_lines(&lines, &query, from, forward).map(|(line, col)| {
+                let view = tab.term.reveal(line);
+                let start = hist.saturating_sub(view);
+                (line, col, line.saturating_sub(start))
+            })
+        };
+        match found {
+            Some((line, col, row)) => {
+                self.search_match = Some((line, col));
+                // Highlight the match on the row where it now sits.
+                self.selection = Some(((row, col), (row, col + len - 1)));
+                if let Some(window) = self.window.as_ref() {
+                    window.set_title(&format!("Search: {query}"));
+                    window.request_redraw();
+                }
+            }
+            None => {
+                self.search_match = None;
+                self.selection = None;
+                if let Some(window) = self.window.as_ref() {
+                    window.set_title(&format!("Search: {query} (no matches)"));
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// Keys while the search prompt is open; returns true when consumed.
+    fn handle_search_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.search.is_none() {
+            return false;
+        }
+        if ev.state != ElementState::Pressed {
+            return true;
+        }
+        match &ev.logical_key {
+            Key::Named(NamedKey::Enter) => {
+                let forward = if self.mods.shift_key() {
+                    !self.search_forward
+                } else {
+                    self.search_forward
+                };
+                self.run_search(forward);
+            }
+            Key::Named(NamedKey::Escape) => self.close_search(),
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(text) = self.search.as_mut() {
+                    text.pop();
+                }
+                self.search_match = None;
+                self.run_search(self.search_forward);
+            }
+            _ => {
+                if let Some(t) = ev.text.as_deref() {
+                    if let Some(text) = self.search.as_mut() {
+                        for ch in t.chars() {
+                            if !ch.is_control() && text.chars().count() < 64 {
+                                text.push(ch);
+                            }
+                        }
+                    }
+                    self.search_match = None;
+                    self.run_search(self.search_forward);
+                }
+            }
+        }
+        true
     }
 
     /// Rows in the active terminal (one page for scrolling).
@@ -1234,6 +1433,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if self.handle_search_key(&key_event) {
+                    return;
+                }
                 if self.handle_rename_key(&key_event) {
                     return;
                 }
@@ -1258,6 +1460,8 @@ impl ApplicationHandler<UserEvent> for App {
                                 return;
                             }
                             TabAction::Rename => self.open_rename(),
+                            TabAction::SearchForward => self.open_search(true),
+                            TabAction::SearchBackward => self.open_search(false),
                             TabAction::MoveLeft => self.move_tab(-1),
                             TabAction::MoveRight => self.move_tab(1),
                             TabAction::ZoomIn => self.zoom(1.0),
@@ -1370,6 +1574,9 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         pending_exit: None,
         held_button: None,
         font_size: cfg_font_size,
+        search: None,
+        search_forward: true,
+        search_match: None,
         hovered_link: None,
         blink_on: true,
         blink_next: None,
@@ -1578,6 +1785,50 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn search_finds_forward_and_backward_with_wrap() {
+        let lines: Vec<String> = ["alpha", "beta", "alpha"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Forward from the middle of the last line wraps to line 0.
+        assert_eq!(find_in_lines(&lines, "alpha", (2, 1), true), Some((0, 0)));
+        // Starting exactly on a match finds it.
+        assert_eq!(find_in_lines(&lines, "alpha", (2, 0), true), Some((2, 0)));
+        // Backward from the top wraps to the last match.
+        assert_eq!(find_in_lines(&lines, "alpha", (0, 0), false), Some((2, 0)));
+        // Backward from line 2 finds the first line.
+        assert_eq!(find_in_lines(&lines, "alpha", (2, 0), false), Some((0, 0)));
+        // Nothing found returns None instead of looping forever.
+        assert_eq!(find_in_lines(&lines, "zzz", (0, 0), true), None);
+        assert_eq!(find_in_lines(&lines, "", (0, 0), true), None);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_counts_chars() {
+        let lines = vec!["ñandu BETA gamma".to_string()];
+        // "BETA" starts after 6 chars ("ñandu ").
+        assert_eq!(find_in_lines(&lines, "beta", (0, 0), true), Some((0, 6)));
+        assert_eq!(find_in_lines(&lines, "BETA", (0, 0), true), Some((0, 6)));
+    }
+
+    #[test]
+    fn search_shortcuts_map_like_the_rust_build() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            tab_shortcut(&Key::Character("f".into()), ctrl_shift),
+            Some(TabAction::SearchForward)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("f".into()), ModifiersState::SUPER),
+            Some(TabAction::SearchForward)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("b".into()), ctrl_shift),
+            Some(TabAction::SearchBackward)
+        );
     }
 
     #[test]

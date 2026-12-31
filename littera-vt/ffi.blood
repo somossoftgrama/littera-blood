@@ -294,6 +294,92 @@ pub fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64 {
     1
 }
 
+/// Total lines addressable for search: history first, then the visible rows.
+/// Exported as `littera_vt_line_count`.
+@export("littera_vt_line_count")
+pub fn littera_vt_line_count(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let count = term.grid.history.len() + term.grid.rows_count
+    std.hot.box_restore<Terminal>(move lease, move term)
+    count
+}
+
+/// UTF-8 text of one line of the history-plus-screen buffer (trailing blanks
+/// trimmed). Exported as `littera_vt_line_text`.
+@export("littera_vt_line_text")
+pub fn littera_vt_line_text(handle: u64, line: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let hist = term.grid.history.len()
+    let cols = term.grid.cols
+    if line >= hist + term.grid.rows_count {
+        std.hot.box_restore<Terminal>(move lease, move term)
+        return 0
+    }
+    // Find the last non-blank cell so trailing spaces are not copied.
+    let last = cols
+    let c: u64 = 0
+    while c < cols {
+        let cell = if line < hist {
+            term.grid.history[line].cells[c]
+        } else {
+            term.grid.rows[line - hist].cells[c]
+        }
+        if cell.ch != 32 && cell.ch != 0 {
+            last = c + 1
+        }
+        c = c + 1
+    }
+    let at: u64 = 0
+    let k: u64 = 0
+    while k < last {
+        let cell = if line < hist {
+            term.grid.history[line].cells[k]
+        } else {
+            term.grid.rows[line - hist].cells[k]
+        }
+        if cell.ch != 0 {
+            at = put_utf8(mut out, at, cell.ch)
+        }
+        k = k + 1
+    }
+    std.hot.box_restore<Terminal>(move lease, move term)
+    at
+}
+
+/// Scroll so `line` (in the history-plus-screen space) is visible.
+/// Exported as `littera_vt_reveal`.
+@export("littera_vt_reveal")
+pub fn littera_vt_reveal(handle: u64, line: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let hist = term.grid.history.len()
+    if line >= hist {
+        term.grid.view_reset()
+        std.hot.box_restore<Terminal>(move lease, move term)
+        return 0
+    }
+    // Put the line near the top of the screen.
+    let view = hist - line
+    term.grid.set_view(view)
+    let out = term.grid.view
+    std.hot.box_restore<Terminal>(move lease, move term)
+    out
+}
+
 /// Copy the text between two grid positions (inclusive), rows separated by LF,
 /// trailing blanks trimmed per row. Returns the byte count written.
 /// Exported as `littera_vt_text` for C/Rust FFI.

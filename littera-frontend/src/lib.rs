@@ -29,6 +29,9 @@ extern "C" {
     fn littera_vt_clipboard_query(handle: u64) -> u64;
     fn littera_vt_link(handle: u64, id: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_link_at(handle: u64, row: u64, col: u64) -> u64;
+    fn littera_vt_line_count(handle: u64) -> u64;
+    fn littera_vt_line_text(handle: u64, line: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_reveal(handle: u64, line: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -210,6 +213,31 @@ impl Terminal {
         assert_no_trap("littera_vt_link");
         buf.truncate(n);
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Lines addressable for search: scrollback first, then the visible rows.
+    pub fn line_count(&self) -> usize {
+        let n = unsafe { littera_vt_line_count(self.handle) };
+        assert_no_trap("littera_vt_line_count");
+        n as usize
+    }
+
+    /// Text of one line in the history-plus-screen space.
+    pub fn line_text(&self, line: usize) -> String {
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            littera_vt_line_text(self.handle, line as u64, buf.as_mut_ptr(), buf.len() as u64)
+        } as usize;
+        assert_no_trap("littera_vt_line_text");
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Scroll so that `line` is visible; returns the resulting view offset.
+    pub fn reveal(&self, line: usize) -> usize {
+        let v = unsafe { littera_vt_reveal(self.handle, line as u64) };
+        assert_no_trap("littera_vt_reveal");
+        v as usize
     }
 
     /// Hyperlink id at a cell, 0 when the cell has none.
@@ -445,6 +473,22 @@ mod tests {
         // The per-cell lookup agrees with the snapshot.
         assert_eq!(term.link_at(0, 0), id);
         assert_eq!(term.link_at(0, 5), 0);
+    }
+
+    #[test]
+    fn lines_and_reveal_cross_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"alpha\r\nbeta\r\ngamma");
+        let count = term.line_count();
+        assert!(count >= 3);
+        let joined: Vec<String> = (0..count).map(|i| term.line_text(i)).collect();
+        assert!(joined.iter().any(|l| l == "alpha"));
+        assert!(joined.iter().any(|l| l == "beta"));
+        assert!(joined.iter().any(|l| l == "gamma"));
+        // Revealing an old line scrolls back; revealing a screen line returns live.
+        assert!(term.reveal(0) > 0);
+        assert_eq!(term.reveal(count - 1), 0);
     }
 
     #[test]
