@@ -27,6 +27,9 @@ pub struct Terminal {
     alt_rows: Vec<Row>,
     saved_row: u64,
     saved_col: u64,
+    title: Vec<u8>,
+    cwd: Vec<u8>,
+    clipboard: Vec<u8>,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -41,6 +44,9 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         alt_rows: Vec.new(),
         saved_row: 0,
         saved_col: 0,
+        title: Vec.new(),
+        cwd: Vec.new(),
+        clipboard: Vec.new(),
     }
 }
 
@@ -80,7 +86,7 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
                 }
             },
             Action.OscDispatch { buffer } => {
-                // Handle OSC actions (window title, colors, etc.)
+                t.osc(buffer)
             },
             Action.None => {},
         }
@@ -201,6 +207,111 @@ pub fn Terminal.save_cursor(mut t: Terminal) {
 /// Restore the cursor position (DECRC).
 pub fn Terminal.restore_cursor(mut t: Terminal) {
     t.grid.cursor_to(t.saved_row, t.saved_col)
+}
+
+/// Index of `needle` in `buf` from `from`, or `buf.len()` when absent.
+fn find_byte(buf: [u8], from: u64, needle: u8) -> u64 {
+    let i = from
+    while i < buf.len() {
+        if buf[i] == needle { return i }
+        i = i + 1
+    }
+    buf.len()
+}
+
+/// Parse a decimal number in `buf[from..to]`.
+fn parse_u64_prefix(buf: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    let i = from
+    while i < to {
+        let b = buf[i]
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48).to_u64() }
+        i = i + 1
+    }
+    v
+}
+
+/// Handle an OSC payload: `number;data`.
+pub fn Terminal.osc(mut t: Terminal, buffer: Vec<u8>) {
+    let len = buffer.len()
+    let sep = find_byte(buffer, 0, 59) // ';'
+    if sep >= len { return }
+    let num = parse_u64_prefix(buffer, 0, sep)
+    let rest = buffer.slice(sep + 1, len)
+
+    if num == 0 || num == 2 {
+        t.title = rest
+    } else if num == 7 {
+        t.cwd = strip_file_url(rest)
+    } else if num == 52 {
+        // 52;c;<base64>: selection then payload.
+        let sel = find_byte(rest, 0, 59)
+        if sel < rest.len() {
+            let payload = rest.slice(sel + 1, rest.len())
+            t.clipboard = decode_base64(payload)
+        }
+    }
+}
+
+/// Extract the path from a `file://host/path` URL.
+fn strip_file_url(url: Vec<u8>) -> Vec<u8> {
+    let len = url.len()
+    let scheme = find_byte(url, 0, 58) // ':'
+    let start = len
+    if scheme + 2 < len && url[scheme + 1] == 47 && url[scheme + 2] == 47 {
+        let after = scheme + 3
+        let host_end = find_byte(url, after, 47)
+        if host_end < len { start = host_end }
+    }
+    if start < len { url.slice(start, len) } else { Vec.new() }
+}
+
+/// Decode standard base64 into raw bytes.
+pub fn decode_base64(src: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    let i: u64 = 0
+    let acc: u32 = 0
+    let bits: u32 = 0
+    while i < src.len() {
+        let v = base64_value(src[i])
+        if v < 64 {
+            acc = (acc << 6u32) | v
+            bits = bits + 6
+            if bits >= 8 {
+                bits = bits - 8
+                let byte = ((acc >> bits) & 255u32).to_u8()
+                out.push(byte)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn base64_value(c: u8) -> u32 {
+    if c >= 65 && c <= 90 { (c - 65).to_u32() }
+    else if c >= 97 && c <= 122 { (c - 97 + 26).to_u32() }
+    else if c >= 48 && c <= 57 { (c - 48 + 52).to_u32() }
+    else if c == 43 { 62 }
+    else if c == 47 { 63 }
+    else { 64 }
+}
+
+/// Current window title.
+pub fn Terminal.title(t: Terminal) -> Vec<u8> {
+    t.title.clone()
+}
+
+/// Current working directory reported by OSC 7.
+pub fn Terminal.cwd(t: Terminal) -> Vec<u8> {
+    t.cwd.clone()
+}
+
+/// Take the clipboard payload from OSC 52, clearing it.
+pub fn Terminal.take_clipboard(mut t: Terminal) -> Vec<u8> {
+    let out = t.clipboard.clone()
+    t.clipboard.clear()
+    out
 }
 
 /// Apply a Select Graphic Rendition sequence.

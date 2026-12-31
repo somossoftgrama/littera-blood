@@ -125,6 +125,63 @@ pub fn littera_vt_scroll(handle: u64, delta: i64) -> u64 {
     view
 }
 
+/// Copy `src` into `out` and return the number of bytes written.
+fn copy_into(mut out: [u8], src: [u8]) -> u64 {
+    let cap = out.len()
+    let n = if src.len() < cap { src.len() } else { cap }
+    let i: u64 = 0
+    while i < n {
+        out[i] = src[i]
+        i = i + 1
+    }
+    n
+}
+
+/// Window title from OSC 0/2. Exported as `littera_vt_title`.
+@export("littera_vt_title")
+pub fn littera_vt_title(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let title = term.title()
+    let n = copy_into(mut out, title)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    n
+}
+
+/// Working directory from OSC 7. Exported as `littera_vt_cwd`.
+@export("littera_vt_cwd")
+pub fn littera_vt_cwd(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let cwd = term.cwd()
+    let n = copy_into(mut out, cwd)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    n
+}
+
+/// Clipboard payload from OSC 52, cleared after reading. Exported as `littera_vt_clipboard`.
+@export("littera_vt_clipboard")
+pub fn littera_vt_clipboard(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let data = term.take_clipboard()
+    let n = copy_into(mut out, data)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    n
+}
+
 /// Free a terminal instance. Exported as `littera_vt_free` for C/Rust FFI.
 @export("littera_vt_free")
 pub fn littera_vt_free(handle: u64) {

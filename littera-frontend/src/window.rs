@@ -71,6 +71,8 @@ struct App {
     pty: Option<Pty>,
     _runtime: Option<Runtime>,
     mods: ModifiersState,
+    window_title: String,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -104,6 +106,38 @@ impl App {
             if let Some(pty) = self.pty.as_ref() {
                 pty.resize(cols as u16, rows as u16);
             }
+        }
+    }
+
+    /// Apply a title set by the program through OSC 0/2.
+    fn sync_window_title(&mut self) {
+        let Some(term) = self.term.as_ref() else {
+            return;
+        };
+        let title = term.title();
+        if title.is_empty() || title == self.window_title {
+            return;
+        }
+        self.window_title = title.clone();
+        if let Some(window) = self.window.as_ref() {
+            window.set_title(&title);
+        }
+    }
+
+    /// Push an OSC 52 clipboard payload to the system clipboard.
+    fn sync_clipboard(&mut self) {
+        let Some(term) = self.term.as_ref() else {
+            return;
+        };
+        let payload = term.take_clipboard();
+        if payload.is_empty() {
+            return;
+        }
+        let Ok(text) = String::from_utf8(payload) else {
+            return;
+        };
+        if let Some(cb) = self.clipboard.as_mut() {
+            let _ = cb.set_text(text);
         }
     }
 
@@ -268,6 +302,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(term) = self.term.as_mut() {
                     term.feed(&bytes);
                 }
+                self.sync_window_title();
+                self.sync_clipboard();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -343,6 +379,8 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         pty: None,
         _runtime: None,
         mods: ModifiersState::empty(),
+        window_title: String::new(),
+        clipboard: arboard::Clipboard::new().ok(),
     };
     event_loop
         .run_app(&mut app)

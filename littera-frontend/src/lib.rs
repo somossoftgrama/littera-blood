@@ -20,6 +20,9 @@ extern "C" {
     fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64;
     fn littera_vt_cursor(handle: u64) -> u64;
     fn littera_vt_scroll(handle: u64, delta: i64) -> u64;
+    fn littera_vt_title(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_cwd(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_clipboard(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_free(handle: u64);
 
     // Blood embedding runtime: a foreign thread must register before calling
@@ -143,6 +146,31 @@ impl Terminal {
         v as usize
     }
 
+    fn read_bytes(&self, f: unsafe extern "C" fn(u64, *mut u8, u64) -> u64, what: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe { f(self.handle, buf.as_mut_ptr(), buf.len() as u64) } as usize;
+        assert_no_trap(what);
+        buf.truncate(n);
+        buf
+    }
+
+    /// Window title set by the program through OSC 0/2.
+    pub fn title(&self) -> String {
+        let bytes = self.read_bytes(littera_vt_title, "littera_vt_title");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Working directory reported through OSC 7.
+    pub fn cwd(&self) -> String {
+        let bytes = self.read_bytes(littera_vt_cwd, "littera_vt_cwd");
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Clipboard payload queued by OSC 52, cleared after reading.
+    pub fn take_clipboard(&self) -> Vec<u8> {
+        self.read_bytes(littera_vt_clipboard, "littera_vt_clipboard")
+    }
+
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
@@ -261,6 +289,19 @@ mod tests {
         // New output snaps back to live.
         term.feed(b"!");
         assert_eq!(term.scroll(0), 0);
+    }
+
+    #[test]
+    fn osc_title_cwd_and_clipboard_cross_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"\x1b]2;my title\x07");
+        assert_eq!(term.title(), "my title");
+        term.feed(b"\x1b]7;file://host/tmp/dir\x07");
+        assert_eq!(term.cwd(), "/tmp/dir");
+        term.feed(b"\x1b]52;c;aGk=\x07");
+        assert_eq!(term.take_clipboard(), b"hi");
+        assert!(term.take_clipboard().is_empty());
     }
 
     #[test]

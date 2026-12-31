@@ -1,0 +1,44 @@
+namespace littera_vt
+
+test "osc 2 sets the window title" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]2;littera on blood\x07")
+    let title = t.title()
+    assert title.len() == 16
+    assert title[0] == 108 // 'l'
+    assert title[8] == 111 // 'o' of "on"
+}
+
+test "osc 0 also sets the title" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]0;hello\x07")
+    assert t.title().len() == 5
+    assert t.title()[0] == 104 // 'h'
+}
+
+test "osc 7 extracts the directory path" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]7;file://vm/home/ubuntu/projects\x07")
+    let cwd = t.cwd()
+    assert cwd.len() == 21
+    assert cwd[0] == 47 // '/'
+    assert cwd[1] == 104 // 'h'
+}
+
+test "osc 52 decodes base64 into the clipboard" {
+    let t = Terminal.new(2, 8)
+    // "hi" in base64 is "aGk=".
+    t.feed(b"\x1b]52;c;aGk=\x07")
+    let clip = t.take_clipboard()
+    assert clip.len() == 2
+    assert clip[0] == 104 // 'h'
+    assert clip[1] == 105 // 'i'
+    // Cleared after taking it.
+    assert t.take_clipboard().len() == 0
+}
+
+test "osc 52 with a wrong selector still decodes the payload" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]52;p;aGk=\x07")
+    assert t.take_clipboard().len() == 2
+}
