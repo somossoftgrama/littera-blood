@@ -46,6 +46,7 @@ pub enum TabAction {
     SearchForward,
     SearchBackward,
     Hints,
+    ToggleVi,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -115,6 +116,7 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
             Some(TabAction::SearchBackward)
         }
         Key::Character(s) if s.eq_ignore_ascii_case("o") && ctrl_shift => Some(TabAction::Hints),
+        Key::Named(NamedKey::Space) if ctrl_shift => Some(TabAction::ToggleVi),
         _ => None,
     }
 }
@@ -160,6 +162,191 @@ fn open_url(uri: &str) {
     #[cfg(not(any(target_os = "macos", windows)))]
     let mut command = std::process::Command::new("xdg-open");
     let _ = command.arg(uri).spawn();
+}
+
+/// Vi mode selection kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViMode {
+    Normal,
+    Char,
+    Line,
+}
+
+/// State of the keyboard cursor when vi mode is active.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViState {
+    pub cursor: (usize, usize),
+    pub anchor: Option<(usize, usize)>,
+    pub mode: ViMode,
+    pub pending_g: bool,
+}
+
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Start of the next word after `at` (vim `w`).
+pub fn move_word_next(lines: &[String], at: (usize, usize)) -> (usize, usize) {
+    let mut line = at.0;
+    let mut col = at.1;
+    if lines.is_empty() {
+        return at;
+    }
+    loop {
+        let chars: Vec<char> = lines[line].chars().collect();
+        if col < chars.len() && !chars[col].is_whitespace() {
+            // Drop the rest of the run we are on.
+            let class = char_class(chars[col]);
+            while col < chars.len() && char_class(chars[col]) == class {
+                col += 1;
+            }
+        }
+        while col < chars.len() && chars[col].is_whitespace() {
+            col += 1;
+        }
+        if col < chars.len() {
+            return (line, col);
+        }
+        if line + 1 >= lines.len() {
+            return (line, chars.len().saturating_sub(1));
+        }
+        line += 1;
+        col = 0;
+        // The first word of a new line starts where the blanks end.
+        let next: Vec<char> = lines[line].chars().collect();
+        while col < next.len() && next[col].is_whitespace() {
+            col += 1;
+        }
+        if col < next.len() {
+            return (line, col);
+        }
+    }
+}
+
+/// Start of the word before `at`.
+pub fn move_word_back(lines: &[String], at: (usize, usize)) -> (usize, usize) {
+    let mut line = at.0;
+    let mut col = at.1;
+    if lines.is_empty() {
+        return at;
+    }
+    loop {
+        let chars: Vec<char> = lines[line].chars().collect();
+        if col > 0 {
+            col -= 1;
+            while col > 0 && chars[col].is_whitespace() {
+                col -= 1;
+            }
+            if chars[col].is_whitespace() {
+                // Line was blank before the cursor.
+            } else {
+                let class = char_class(chars[col]);
+                while col > 0 && char_class(chars[col - 1]) == class {
+                    col -= 1;
+                }
+                return (line, col);
+            }
+        }
+        if line == 0 {
+            return (0, 0);
+        }
+        line -= 1;
+        col = lines[line].chars().count();
+    }
+}
+
+/// End of the word at or after `at` (vim `e`).
+pub fn move_word_end(lines: &[String], at: (usize, usize)) -> (usize, usize) {
+    let mut line = at.0;
+    let mut col = at.1;
+    let mut first = true;
+    if lines.is_empty() {
+        return at;
+    }
+    loop {
+        let chars: Vec<char> = lines[line].chars().collect();
+        let mut c = col;
+        while c < chars.len() && chars[c].is_whitespace() {
+            c += 1;
+        }
+        if c < chars.len() {
+            let class = char_class(chars[c]);
+            let mut e = c;
+            while e + 1 < chars.len() && char_class(chars[e + 1]) == class {
+                e += 1;
+            }
+            if e > col || !first || c > col {
+                return (line, e);
+            }
+            // Already on the last char of a word: move on to the next one.
+            col = c + 1;
+            first = false;
+            continue;
+        }
+        if line + 1 >= lines.len() {
+            return (line, chars.len().saturating_sub(1));
+        }
+        line += 1;
+        col = 0;
+        first = false;
+    }
+}
+
+/// First non-blank column of a line.
+pub fn first_non_blank(line: &str) -> usize {
+    line.chars().position(|c| !c.is_whitespace()).unwrap_or(0)
+}
+
+/// Last non-blank column of a line.
+pub fn last_non_blank(line: &str) -> usize {
+    line.trim_end().chars().count().saturating_sub(1)
+}
+
+/// Text of a linear selection between two points (inclusive), lines joined by LF.
+pub fn selection_text(lines: &[String], a: (usize, usize), b: (usize, usize)) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let mut out = String::new();
+    for line in lo.0..=hi.0.min(lines.len().saturating_sub(1)) {
+        let text = &lines[line];
+        let chars: Vec<char> = text.chars().collect();
+        let from = if line == lo.0 {
+            lo.1.min(chars.len())
+        } else {
+            0
+        };
+        let to = if line == hi.0 {
+            (hi.1 + 1).min(chars.len())
+        } else {
+            chars.len()
+        };
+        if from < to {
+            out.extend(chars[from..to].iter());
+        }
+        if line < hi.0 {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Text of whole lines `a..=b` (trimmed at the right).
+pub fn lines_text(lines: &[String], a: usize, b: usize) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let hi = hi.min(lines.len().saturating_sub(1));
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+        if i > lo {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end());
+    }
+    out
 }
 
 /// A jump target found on screen for hint mode.
@@ -543,6 +730,8 @@ struct App {
     click_info: Option<(Instant, (usize, usize), u8)>,
     /// Hints overlay: candidates and the query typed so far.
     hints: Option<(Vec<Hint>, String)>,
+    /// Vi mode keyboard cursor, when active.
+    vi: Option<ViState>,
     /// Config file being watched for hot reload.
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
@@ -1025,6 +1214,277 @@ impl App {
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
+    }
+
+    /// Every line of the history-plus-screen buffer as text.
+    fn all_lines(&mut self) -> Vec<String> {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return Vec::new();
+        };
+        let count = tab.term.line_count();
+        (0..count).map(|i| tab.term.line_text(i)).collect()
+    }
+
+    /// Geometry helpers: (history lines, rows, view offset, top visible line).
+    fn view_geometry(&mut self) -> (usize, usize, usize, usize) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return (0, 0, 0, 0);
+        };
+        let rows = tab.term.rows();
+        let count = tab.term.line_count();
+        let hist = count.saturating_sub(rows);
+        let view = tab.term.scroll(0);
+        (hist, rows, view, hist.saturating_sub(view))
+    }
+
+    /// Scroll just enough to keep `line` on screen.
+    fn ensure_line_visible(&mut self, line: usize) {
+        let (hist, rows, _view, top) = self.view_geometry();
+        if rows == 0 {
+            return;
+        }
+        let bottom = top + rows - 1;
+        if line < top {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.term.reveal(line);
+            }
+        } else if line > bottom {
+            let want_top = line.saturating_sub(rows - 1);
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if want_top < hist {
+                    tab.term.reveal(want_top);
+                } else {
+                    // Bottom of the buffer: reveal a screen line resets the view.
+                    let count = tab.term.line_count();
+                    tab.term.reveal(count.saturating_sub(1));
+                }
+            }
+        }
+    }
+
+    /// Mirror the vi cursor and selection into the highlight.
+    fn sync_vi_selection(&mut self) {
+        let Some(vi) = self.vi.clone() else {
+            return;
+        };
+        let (hist, _rows, _view, top) = self.view_geometry();
+        let _ = hist;
+        let bar = self.bar_rows();
+        let to_window = |line: usize| line.saturating_sub(top) + bar;
+        let sel = match (vi.anchor, vi.mode) {
+            (Some(anchor), ViMode::Char) => Some((
+                (to_window(anchor.0), anchor.1),
+                (to_window(vi.cursor.0), vi.cursor.1),
+            )),
+            (Some(anchor), ViMode::Line) => {
+                let (lo, hi) = if anchor.0 <= vi.cursor.0 {
+                    (anchor.0, vi.cursor.0)
+                } else {
+                    (vi.cursor.0, anchor.0)
+                };
+                let last_col = if vi.cursor.0 == hi {
+                    vi.cursor.1
+                } else {
+                    anchor.1.max(vi.cursor.1)
+                };
+                Some(((to_window(lo), 0), (to_window(hi), last_col)))
+            }
+            _ => Some((
+                (to_window(vi.cursor.0), vi.cursor.1),
+                (to_window(vi.cursor.0), vi.cursor.1),
+            )),
+        };
+        self.selection = sel;
+    }
+
+    fn enter_vi(&mut self) {
+        let (hist, _rows, _view, _top) = self.view_geometry();
+        let row = self.active_tab().map(|t| t.term.cursor().0).unwrap_or(0);
+        let col = self.active_tab().map(|t| t.term.cursor().1).unwrap_or(0);
+        self.vi = Some(ViState {
+            cursor: (hist + row, col),
+            anchor: None,
+            mode: ViMode::Normal,
+            pending_g: false,
+        });
+        self.sync_vi_selection();
+        if let Some(window) = self.window.as_ref() {
+            window.set_title("-- VI --");
+            window.request_redraw();
+        }
+    }
+
+    fn exit_vi(&mut self) {
+        self.vi = None;
+        self.selection = None;
+        self.window_title.clear();
+        self.sync_window_title();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Keys while vi mode is active; returns true when consumed.
+    fn handle_vi_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.vi.is_none() {
+            return false;
+        }
+        if ev.state != ElementState::Pressed {
+            return true;
+        }
+        let Key::Character(text) = &ev.logical_key else {
+            if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) {
+                self.exit_vi();
+            }
+            return true;
+        };
+        let Some(ch) = text.chars().next() else {
+            return true;
+        };
+        let lines = self.all_lines();
+        let total = lines.len();
+        let rows = self.view_geometry().1;
+        let cols = self.active_tab().map(|t| t.term.cols()).unwrap_or(1);
+        let mut vi = self.vi.clone().unwrap();
+        let mut exit = false;
+        let mut copy: Option<String> = None;
+        let mut search: Option<bool> = None;
+        let mut open_target: Option<String> = None;
+
+        if vi.pending_g {
+            vi.pending_g = false;
+            if ch == 'g' {
+                vi.cursor = (0, 0);
+            }
+        } else {
+            match ch {
+                'h' => vi.cursor.1 = vi.cursor.1.saturating_sub(1),
+                'l' => vi.cursor.1 = (vi.cursor.1 + 1).min(cols.saturating_sub(1)),
+                'j' => vi.cursor.0 = (vi.cursor.0 + 1).min(total.saturating_sub(1)),
+                'k' => vi.cursor.0 = vi.cursor.0.saturating_sub(1),
+                'w' => vi.cursor = move_word_next(&lines, vi.cursor),
+                'b' => vi.cursor = move_word_back(&lines, vi.cursor),
+                'e' => vi.cursor = move_word_end(&lines, vi.cursor),
+                '0' => vi.cursor.1 = 0,
+                '^' => {
+                    let line = lines.get(vi.cursor.0).map(|s| s.as_str()).unwrap_or("");
+                    vi.cursor.1 = first_non_blank(line);
+                }
+                '$' => {
+                    let line = lines.get(vi.cursor.0).map(|s| s.as_str()).unwrap_or("");
+                    vi.cursor.1 = last_non_blank(line);
+                }
+                'G' => {
+                    // Last non-empty line.
+                    let mut last = 0;
+                    for (i, l) in lines.iter().enumerate() {
+                        if !l.trim().is_empty() {
+                            last = i;
+                        }
+                    }
+                    vi.cursor.0 = last;
+                }
+                'H' => vi.cursor.0 = self.view_geometry().3.min(total.saturating_sub(1)),
+                'M' => {
+                    let top = self.view_geometry().3;
+                    vi.cursor.0 = (top + rows.saturating_sub(1) / 2).min(total.saturating_sub(1));
+                }
+                'L' => {
+                    let top = self.view_geometry().3;
+                    vi.cursor.0 = (top + rows.saturating_sub(1)).min(total.saturating_sub(1));
+                }
+                'u' => {
+                    let half = (rows / 2).max(1);
+                    vi.cursor.0 = vi.cursor.0.saturating_sub(half);
+                }
+                'd' => {
+                    let half = (rows / 2).max(1);
+                    vi.cursor.0 = (vi.cursor.0 + half).min(total.saturating_sub(1));
+                }
+                'g' => vi.pending_g = true,
+                'v' => {
+                    if vi.mode == ViMode::Char {
+                        vi.mode = ViMode::Normal;
+                        vi.anchor = None;
+                    } else {
+                        vi.mode = ViMode::Char;
+                        vi.anchor = Some(vi.cursor);
+                    }
+                }
+                'V' => {
+                    if vi.mode == ViMode::Line {
+                        vi.mode = ViMode::Normal;
+                        vi.anchor = None;
+                    } else {
+                        vi.mode = ViMode::Line;
+                        vi.anchor = Some(vi.cursor);
+                    }
+                }
+                'y' => {
+                    let anchor = vi.anchor.unwrap_or(vi.cursor);
+                    let text = match vi.mode {
+                        ViMode::Line => lines_text(&lines, anchor.0, vi.cursor.0),
+                        _ => selection_text(&lines, anchor, vi.cursor),
+                    };
+                    copy = Some(text);
+                    exit = true;
+                }
+                'o' => {
+                    let (hist, _r, _v, top) = self.view_geometry();
+                    let _ = hist;
+                    let screen_row = vi.cursor.0.saturating_sub(top);
+                    if let Some(tab) = self.active_tab() {
+                        let id = tab.term.link_at(screen_row, vi.cursor.1);
+                        if id != 0 {
+                            let uri = tab.term.link(id);
+                            if !uri.is_empty() {
+                                open_target = Some(uri);
+                            }
+                        }
+                    }
+                }
+                '/' => search = Some(true),
+                '?' => search = Some(false),
+                'q' => exit = true,
+                _ => {}
+            }
+        }
+
+        if let Some(text) = copy {
+            if let Some(cb) = self.clipboard.as_mut() {
+                let _ = cb.set_text(text);
+            }
+            self.exit_vi();
+            return true;
+        }
+        if let Some(uri) = open_target {
+            if link_allowed(&uri) {
+                open_url(&uri);
+            }
+            return true;
+        }
+        if let Some(forward) = search {
+            self.exit_vi();
+            self.open_search(forward);
+            return true;
+        }
+        if exit {
+            self.exit_vi();
+            return true;
+        }
+        let line = vi.cursor.0;
+        // Keep the column inside the line.
+        let line_len = lines.get(line).map(|l| l.chars().count()).unwrap_or(0);
+        if line_len > 0 && vi.cursor.1 >= line_len {
+            vi.cursor.1 = line_len - 1;
+        }
+        self.vi = Some(vi);
+        self.ensure_line_visible(line);
+        self.sync_vi_selection();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+        true
     }
 
     /// Collect hints from the visible rows and show the prompt.
@@ -1804,6 +2264,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if self.handle_vi_key(&key_event) {
+                    return;
+                }
                 if self.handle_hint_key(&key_event) {
                     return;
                 }
@@ -1835,6 +2298,13 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             TabAction::Rename => self.open_rename(),
                             TabAction::Hints => self.open_hints(),
+                            TabAction::ToggleVi => {
+                                if self.vi.is_some() {
+                                    self.exit_vi();
+                                } else {
+                                    self.enter_vi();
+                                }
+                            }
                             TabAction::SearchForward => self.open_search(true),
                             TabAction::SearchBackward => self.open_search(false),
                             TabAction::MoveLeft => self.move_tab(-1),
@@ -1954,6 +2424,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         search_match: None,
         click_info: None,
         hints: None,
+        vi: None,
         config_path: config::default_path(),
         config_mtime: None,
         last_config_check: Instant::now(),
@@ -2165,6 +2636,57 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn vi_word_motions_follow_char_classes() {
+        let lines: Vec<String> = ["foo bar-baz qux", "second line"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // w jumps to the start of the next word.
+        assert_eq!(move_word_next(&lines, (0, 0)), (0, 4));
+        // Punctuation forms its own class: from "bar" the next stop is '-'.
+        assert_eq!(move_word_next(&lines, (0, 4)), (0, 7));
+        assert_eq!(move_word_next(&lines, (0, 7)), (0, 8));
+        assert_eq!(move_word_next(&lines, (0, 12)), (1, 0));
+        // b goes back to the previous word start.
+        assert_eq!(move_word_back(&lines, (0, 12)), (0, 8));
+        assert_eq!(move_word_back(&lines, (1, 0)), (0, 12));
+        // e reaches the end of the word.
+        assert_eq!(move_word_end(&lines, (0, 0)), (0, 2));
+        assert_eq!(move_word_end(&lines, (0, 4)), (0, 6));
+    }
+
+    #[test]
+    fn vi_line_extents_skip_blanks() {
+        assert_eq!(first_non_blank("   indented"), 3);
+        assert_eq!(first_non_blank("none"), 0);
+        assert_eq!(last_non_blank("hello   "), 4);
+        assert_eq!(last_non_blank("   "), 0);
+    }
+
+    #[test]
+    fn vi_selection_text_joins_lines() {
+        let lines: Vec<String> = ["alpha beta", "gamma", "delta"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(selection_text(&lines, (0, 6), (0, 9)), "beta");
+        assert_eq!(selection_text(&lines, (0, 6), (1, 4)), "beta\ngamma");
+        // Reversed anchors normalise.
+        assert_eq!(selection_text(&lines, (1, 0), (0, 0)), "alpha beta\ng");
+        // Whole lines trim the right side.
+        assert_eq!(lines_text(&lines, 0, 2), "alpha beta\ngamma\ndelta");
+    }
+
+    #[test]
+    fn vi_shortcut_maps_to_toggle() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::Space), ctrl_shift),
+            Some(TabAction::ToggleVi)
+        );
     }
 
     #[test]

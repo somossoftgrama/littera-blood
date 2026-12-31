@@ -77,9 +77,16 @@ means "pick the platform default".
 | Move tab left / right | Ctrl+Shift+Alt+Left / Right | Ctrl+Shift+Alt+Left / Right |
 | Search scrollback | Cmd+F / Ctrl+Shift+F | Ctrl+Shift+F (next) / Ctrl+Shift+B (previous) |
 | Hints (open URLs, copy paths) | Ctrl+Shift+O | Ctrl+Shift+O |
+| Vi mode | Ctrl+Shift+Space | Ctrl+Shift+Space |
 
 The config file is watched: editing it applies the new font, colours, padding,
 cursor and scrollback without restarting.
+
+Vi mode moves a keyboard cursor over the screen and scrollback: `h j k l` move,
+`w b e` skip words, `0 ^ $` go to the line edges, `gg` / `G` to the top and
+bottom, `H M L` to the viewport, `u d` half a page, `v` and `V` start a
+character or line selection, `y` copies and leaves, `o` opens the link under the
+cursor, `/` and `?` start a search, and `q` or `Esc` leaves.
 
 Clicking a tab switches to it and clicking its `x` closes it. Closing the window
 or the last tab while a shell is still running asks for a second press within
