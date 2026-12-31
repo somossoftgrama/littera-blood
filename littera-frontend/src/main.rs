@@ -1,13 +1,28 @@
-//! Demo entry point for the Rust frontend over the Blood terminal core.
+//! Entry point for the Rust frontend over the Blood terminal core.
 //!
-//! Feeds text into the Blood terminal, pulls the cell snapshot and renders it
-//! to a PNG with the reference CPU renderer.
+//! With `--window [shell]` it opens a live window running the shell through a
+//! PTY on top of the Blood terminal. Otherwise it feeds a short transcript,
+//! renders the snapshot to a PNG and prints the text.
 
 use littera_frontend::gpu::GpuRenderer;
 use littera_frontend::render::{write_png, GridRenderer, Theme};
-use littera_frontend::{Runtime, Terminal};
+use littera_frontend::{window, Runtime, Terminal};
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a.as_str()) == Some("--window") {
+        let shell = args
+            .get(1)
+            .cloned()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        if let Err(e) = window::run(&shell) {
+            eprintln!("window failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let _rt = Runtime::enter();
 
     let mut term = Terminal::new(24, 80);
@@ -30,8 +45,9 @@ fn main() {
         }
     };
 
-    let out = std::env::args()
-        .nth(1)
+    let out = args
+        .first()
+        .cloned()
         .unwrap_or_else(|| "/tmp/littera-blood.png".to_string());
     let path = std::path::Path::new(&out);
     write_png(path, w, h, &rgba).expect("write png");

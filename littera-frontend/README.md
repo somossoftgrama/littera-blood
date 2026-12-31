@@ -36,6 +36,10 @@ cargo test
 cargo run -- /tmp/littera-blood.png
 ```
 
+`cargo run -- --window [shell]` opens a live window: winit event loop, wgpu
+surface, `portable-pty` feeding the Blood terminal, keyboard input forwarded
+back to the shell.
+
 `cargo run` draws the grid snapshot with the wgpu pipeline (`src/gpu.rs`:
 atlas of glyphs, one textured quad per background cell and per glyph) and
 writes a PNG. If no GPU adapter is available it falls back to the CPU

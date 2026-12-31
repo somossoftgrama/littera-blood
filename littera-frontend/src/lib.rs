@@ -5,7 +5,9 @@
 //! flat snapshot of the visible cells to render.
 
 pub mod gpu;
+pub mod pty;
 pub mod render;
+pub mod window;
 
 const CELL_BYTES: usize = 16;
 

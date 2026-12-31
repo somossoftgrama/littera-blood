@@ -7,6 +7,7 @@ edition = "2021"
 winit = "0.30"
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 png = "0.18"
+portable-pty = "0.9"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }

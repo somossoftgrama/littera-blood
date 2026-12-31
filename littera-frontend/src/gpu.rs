@@ -104,7 +104,26 @@ impl GpuRenderer {
             ..Default::default()
         }))
         .ok()?;
+        GpuRenderer::from_device(
+            device,
+            queue,
+            family,
+            font_size,
+            scale,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
 
+    /// Build the renderer on an existing device, as used by the window path
+    /// where the device has to match the surface's adapter.
+    pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        family: &str,
+        font_size: f32,
+        scale: f32,
+        format: wgpu::TextureFormat,
+    ) -> Option<GpuRenderer> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("littera-frontend-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -161,7 +180,7 @@ impl GpuRenderer {
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -321,16 +340,16 @@ impl GpuRenderer {
     }
 
     /// Draw the grid into a fresh offscreen texture and read the pixels back.
-    pub fn render_to_rgba(
+    fn frame_vertices(
         &mut self,
         cells: &[Cell],
         cols: usize,
         rows: usize,
         theme: Theme,
-    ) -> (u32, u32, Vec<u8>) {
+        width: u32,
+        height: u32,
+    ) -> (Vec<Vertex>, [f32; 4]) {
         let (cell_w, cell_h) = self.raster.cell_size();
-        let width = (cell_w * cols as f32).ceil().max(1.0) as u32;
-        let height = (cell_h * rows as f32).ceil().max(1.0) as u32;
 
         // Collect the glyph set for this frame before building vertices.
         for cell in cells.iter() {
@@ -419,6 +438,21 @@ impl GpuRenderer {
                 );
             }
         }
+        (verts, bg)
+    }
+
+    /// Draw the grid into a fresh offscreen texture and read the pixels back.
+    pub fn render_to_rgba(
+        &mut self,
+        cells: &[Cell],
+        cols: usize,
+        rows: usize,
+        theme: Theme,
+    ) -> (u32, u32, Vec<u8>) {
+        let (cell_w, cell_h) = self.raster.cell_size();
+        let width = (cell_w * cols as f32).ceil().max(1.0) as u32;
+        let height = (cell_h * rows as f32).ceil().max(1.0) as u32;
+        let (verts, bg) = self.frame_vertices(cells, cols, rows, theme, width, height);
 
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("littera-frontend-target"),
@@ -543,6 +577,80 @@ impl GpuRenderer {
         readback.unmap();
 
         (width, height, out)
+    }
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Draw the grid into a surface or texture view sized `width` x `height`.
+    pub fn render_to_view(
+        &mut self,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        cells: &[Cell],
+        cols: usize,
+        rows: usize,
+        theme: Theme,
+    ) {
+        let (verts, bg) = self.frame_vertices(cells, cols, rows, theme, width, height);
+        if !verts.is_empty() {
+            let bytes = bytemuck::cast_slice(&verts);
+            let needed = bytes.len() as u64;
+            if self.vertex_buf.as_ref().map(|(_, c)| *c).unwrap_or(0) < needed {
+                let cap = needed.next_power_of_two();
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("littera-frontend-verts"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.vertex_buf = Some((buf, cap));
+            }
+            if let Some((buf, _)) = &self.vertex_buf {
+                self.queue.write_buffer(buf, 0, bytes);
+            }
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("littera-frontend-window-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg[0] as f64,
+                            g: bg[1] as f64,
+                            b: bg[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !verts.is_empty() {
+                if let Some((buf, _)) = &self.vertex_buf {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..verts.len() as u32, 0..1);
+                }
+            }
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
     }
 }
 
