@@ -78,8 +78,12 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    /// Kept alive for the bind group even though it is not read directly.
+    #[allow(dead_code)]
     sampler: wgpu::Sampler,
     atlas_tex: wgpu::Texture,
+    /// Kept alive for the bind group even though it is not read directly.
+    #[allow(dead_code)]
     atlas_view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     atlas_data: Vec<u8>,

@@ -316,7 +316,7 @@ impl ApplicationHandler<UserEvent> for App {
         surface_config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &surface_config);
 
-        let Some(mut gpu) = GpuRenderer::from_device(
+        let Some(gpu) = GpuRenderer::from_device(
             device,
             queue,
             "",
