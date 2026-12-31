@@ -20,12 +20,6 @@ fn main() {
     };
     gpu.set_cursor(Some((2, 0)));
     let (w, h, rgba) = gpu.render_to_rgba(&cells, cols, rows + 1, Theme::default());
-    write_png(
-        std::path::Path::new("/tmp/littera-tabs.png"),
-        w,
-        h,
-        &rgba,
-    )
-    .unwrap();
+    write_png(std::path::Path::new("/tmp/littera-tabs.png"), w, h, &rgba).unwrap();
     println!("wrote /tmp/littera-tabs.png ({w}x{h})");
 }
