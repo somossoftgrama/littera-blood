@@ -1,0 +1,16 @@
+namespace littera_vt
+
+/// Full-screen snapshot must write every visible cell.
+test "snapshot covers a full 24x80 screen" {
+    let handle = littera_vt_new(24, 80)
+    let msg = b"top line"
+    littera_vt_feed(handle, msg, 8)
+
+    let buf = Vec.filled<u8>(16 * 1920, 0)
+    let written = littera_vt_snapshot(handle, mut buf.view_of_mut())
+    assert written == 1920
+    assert buf[0] == 116 // 't'
+    assert buf[1919 * 16] == 32 // last cell is a blank
+
+    littera_vt_free(handle)
+}

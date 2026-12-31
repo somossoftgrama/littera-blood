@@ -1,0 +1,179 @@
+//! Thin Rust frontend over the Blood terminal core.
+//!
+//! The Blood static library owns the parser and the cell grid. This layer
+//! creates a terminal through the FFI, feeds PTY bytes into it and reads a
+//! flat snapshot of the visible cells to render.
+
+const CELL_BYTES: usize = 16;
+
+extern "C" {
+    fn littera_vt_new(rows: u64, cols: u64) -> u64;
+    // Blood exports `[u8]` as (ptr, size_t); `len` follows the slice length.
+    fn littera_vt_feed(handle: u64, bytes: *const u8, bytes_len: u64, len: u64);
+    // `mut [u8]` out-parameter arrives as (ptr, size_t).
+    fn littera_vt_snapshot(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_free(handle: u64);
+
+    // Blood embedding runtime: a foreign thread must register before calling
+    // into the library, or its allocations and box handles are refused.
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn blood_last_trap_code() -> i32;
+    fn blood_last_trap_msg() -> *const std::os::raw::c_char;
+}
+
+/// A Blood `@export` returns zero on an internal trap. Surface it loudly
+/// instead of silently reading an empty snapshot.
+fn assert_no_trap(what: &str) {
+    let code = unsafe { blood_last_trap_code() };
+    if code != 0 {
+        let msg = unsafe {
+            std::ffi::CStr::from_ptr(blood_last_trap_msg())
+                .to_string_lossy()
+                .into_owned()
+        };
+        panic!("blood trapped in {what}: code={code} msg={msg}");
+    }
+}
+
+/// Registers the current thread with the Blood runtime for its lifetime.
+pub struct Runtime;
+
+impl Runtime {
+    pub fn enter() -> Runtime {
+        let code = unsafe { blood_thread_enter() };
+        assert_eq!(code, 0, "blood_thread_enter failed with {code}");
+        Runtime
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe { blood_thread_leave() };
+    }
+}
+
+/// One cell as Blood writes it: ch, fg, bg, flags, pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u16,
+}
+
+impl Cell {
+    fn from_bytes(b: &[u8]) -> Cell {
+        Cell {
+            ch: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            fg: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            bg: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            flags: u16::from_le_bytes([b[12], b[13]]),
+        }
+    }
+}
+
+pub struct Terminal {
+    handle: u64,
+    rows: usize,
+    cols: usize,
+}
+
+impl Terminal {
+    pub fn new(rows: usize, cols: usize) -> Terminal {
+        let handle = unsafe { littera_vt_new(rows as u64, cols as u64) };
+        assert_no_trap("littera_vt_new");
+        assert!(handle != 0, "blood returned a null terminal handle");
+        Terminal { handle, rows, cols }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        unsafe {
+            littera_vt_feed(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len() as u64,
+                bytes.len() as u64,
+            )
+        };
+        assert_no_trap("littera_vt_feed");
+    }
+
+    /// Pull a snapshot of the visible grid from Blood.
+    pub fn snapshot(&self) -> Vec<Cell> {
+        let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
+        let written = unsafe {
+            littera_vt_snapshot(self.handle, buf.as_mut_ptr(), buf.len() as u64)
+        } as usize;
+        assert_no_trap("littera_vt_snapshot");
+        assert_eq!(written, self.rows * self.cols, "short snapshot from blood");
+        (0..written)
+            .map(|i| Cell::from_bytes(&buf[i * CELL_BYTES..(i + 1) * CELL_BYTES]))
+            .collect()
+    }
+
+    /// Render a snapshot as text, one line per row.
+    pub fn render(&self) -> Vec<String> {
+        let cells = self.snapshot();
+        let mut lines = Vec::with_capacity(self.rows);
+        for r in 0..self.rows {
+            let mut line = String::new();
+            for c in 0..self.cols {
+                let cell = cells[r * self.cols + c];
+                line.push(char::from_u32(cell.ch).unwrap_or(' '));
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        unsafe { littera_vt_free(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_reaches_the_grid() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(4, 16);
+        term.feed(b"Hi");
+        let lines = term.render();
+        assert_eq!(lines[0], "Hi");
+        assert_eq!(lines[1], "");
+    }
+
+    #[test]
+    fn newline_moves_to_the_next_row() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(4, 16);
+        term.feed(b"one\r\ntwo");
+        let lines = term.render();
+        assert_eq!(lines[0], "one");
+        assert_eq!(lines[1], "two");
+    }
+
+    #[test]
+    fn cells_carry_colors() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"A");
+        let cells = term.snapshot();
+        assert_eq!(cells[0].ch, 'A' as u32);
+        assert_eq!(cells[0].fg, 0);
+        assert_eq!(cells[0].bg, 0);
+    }
+}

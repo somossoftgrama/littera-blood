@@ -1,0 +1,28 @@
+namespace littera_vt
+
+test "repeated lease cycles keep working" {
+    let t = Terminal.new(24, 80)
+    let key = std.hot.box_key<Terminal>()
+    let handle = try { std.hot.try_box_new_shared_with_key<Terminal>(move t, key)? } catch { _ => 0 }
+    assert handle != 0
+
+    let rounds: u64 = 0
+    while rounds < 3 {
+        let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+        let .Claimed(taken) = move claim else { assert false }
+        let (lease, term) = taken
+        term.feed(b"xy")
+        std.hot.box_restore<Terminal>(move lease, move term)
+        rounds = rounds + 1
+    }
+
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { assert false }
+    let (lease, term) = taken
+    let buf = Vec.filled<u8>(16 * 1920, 0)
+    let written = term.grid.snapshot_bytes(mut buf.view_of_mut())
+    assert written == 1920
+    std.hot.box_restore<Terminal>(move lease, move term)
+
+    std.hot.box_drop<Terminal>(handle)
+}

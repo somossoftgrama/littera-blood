@@ -1,0 +1,49 @@
+namespace littera_vt
+
+/// The FFI path the Rust frontend uses: new -> feed -> snapshot -> free.
+test "ffi round trip exposes cells to the frontend" {
+    let handle = littera_vt_new(24, 80)
+    assert handle != 0
+
+    let msg = b"Hold"
+    littera_vt_feed(handle, msg, 4)
+
+    let buf = Vec.filled<u8>(16 * 8, 0)
+    let written = littera_vt_snapshot(handle, mut buf.view_of_mut())
+    assert written == 8
+
+    // Cell 0 holds 'H' (72), cell 1 'o' (111), cell 2 'l' (108), cell 3 'd' (100).
+    assert buf[0] == 72
+    assert buf[16] == 111
+    assert buf[32] == 108
+    assert buf[48] == 100
+
+    // Cells past the text stay as blank spaces (32).
+    assert buf[64] == 32
+
+    littera_vt_free(handle)
+}
+
+/// Feeding through the FFI honors newlines exactly like the direct API.
+test "ffi feed advances rows on newline" {
+    let handle = littera_vt_new(24, 80)
+    let msg = b"AB"
+    littera_vt_feed(handle, msg, 2)
+    let nl = b"\n"
+    littera_vt_feed(handle, nl, 1)
+
+    // Cell index 80 is the first cell of row 1.
+    let buf = Vec.filled<u8>(16 * 81, 0)
+    let written = littera_vt_snapshot(handle, mut buf.view_of_mut())
+    assert written == 81
+
+    littera_vt_free(handle)
+}
+
+/// A zero handle is a safe no-op, never a trap.
+test "ffi ignores a zero handle" {
+    littera_vt_feed(0, b"x", 1)
+    let buf = Vec.filled<u8>(16, 0)
+    assert littera_vt_snapshot(0, mut buf.view_of_mut()) == 0
+    littera_vt_free(0)
+}

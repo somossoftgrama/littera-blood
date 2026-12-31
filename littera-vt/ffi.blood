@@ -1,0 +1,88 @@
+namespace littera_vt
+
+/// Flat, C-compatible cell record (16 bytes) for the frontend renderer.
+/// Layout: ch (u32) | fg (u32) | bg (u32) | flags (u16) | pad (u16)
+pub const CELL_BYTES: u64 = 16
+
+/// Create a new terminal instance and return its handle as a raw pointer.
+/// Exported as `littera_vt_new` for C/Rust FFI.
+@export("littera_vt_new")
+pub fn littera_vt_new(rows: u64, cols: u64) -> u64 {
+    let t = Terminal.new(rows, cols)
+    let key = std.hot.box_key<Terminal>()
+    try { std.hot.try_box_new_shared_with_key<Terminal>(move t, key)? } catch { _ => 0 }
+}
+
+/// Feed raw bytes into the terminal.
+/// Exported as `littera_vt_feed` for C/Rust FFI.
+@export("littera_vt_feed")
+pub fn littera_vt_feed(handle: u64, bytes: [u8], len: u64) {
+    if handle == 0 {
+        return
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return }
+    let (lease, term) = taken
+    term.feed(bytes[0..len])
+    std.hot.box_restore<Terminal>(move lease, move term)
+}
+
+/// Copy the visible grid into `out` as packed 16-byte cells.
+/// Returns the number of cells written, or 0 when the handle is invalid.
+/// Exported as `littera_vt_snapshot` for C/Rust FFI.
+///
+/// The copy loop is inlined on purpose: handing the leased terminal's grid to
+/// a `Grid` method together with a caller-owned `mut [u8]` trips an aliasing
+/// assertion inside the staticlib export wrapper, while the same loop inline
+/// runs fine.
+@export("littera_vt_snapshot")
+pub fn littera_vt_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let cols = term.grid.cols
+    let total = cols * term.grid.rows_count
+    let cap = out.len() / 16
+    let count = if total < cap { total } else { cap }
+    let i: u64 = 0
+    while i < count {
+        let r = i / cols
+        let c = i % cols
+        let cell = term.grid.rows[r].cells[c]
+        let at = i * 16
+        let ch = cell.ch
+        out[at] = (ch & 255u32).to_u8()
+        out[at + 1] = ((ch >> 8u32) & 255u32).to_u8()
+        out[at + 2] = ((ch >> 16u32) & 255u32).to_u8()
+        out[at + 3] = ((ch >> 24u32) & 255u32).to_u8()
+        let fg = cell.fg
+        out[at + 4] = (fg & 255u32).to_u8()
+        out[at + 5] = ((fg >> 8u32) & 255u32).to_u8()
+        out[at + 6] = ((fg >> 16u32) & 255u32).to_u8()
+        out[at + 7] = ((fg >> 24u32) & 255u32).to_u8()
+        let bg = cell.bg
+        out[at + 8] = (bg & 255u32).to_u8()
+        out[at + 9] = ((bg >> 8u32) & 255u32).to_u8()
+        out[at + 10] = ((bg >> 16u32) & 255u32).to_u8()
+        out[at + 11] = ((bg >> 24u32) & 255u32).to_u8()
+        let flags = cell.flags
+        out[at + 12] = (flags & 255u16).to_u8()
+        out[at + 13] = ((flags >> 8u16) & 255u16).to_u8()
+        out[at + 14] = 0
+        out[at + 15] = 0
+        i = i + 1
+    }
+    std.hot.box_restore<Terminal>(move lease, move term)
+    count
+}
+
+/// Free a terminal instance. Exported as `littera_vt_free` for C/Rust FFI.
+@export("littera_vt_free")
+pub fn littera_vt_free(handle: u64) {
+    if handle != 0 {
+        std.hot.box_drop<Terminal>(handle)
+    }
+}
