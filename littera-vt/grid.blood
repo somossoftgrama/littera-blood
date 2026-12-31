@@ -141,6 +141,41 @@ pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
 }
 
 /// Scroll the grid up by one line.
+/// Fit `n` columns into one row, padding or trimming.
+pub fn Row.set_cols(mut r: Row, cols: u64) {
+    let have = r.cells.len()
+    if cols > have {
+        let extra = cols - have
+        for _ in 0..extra {
+            r.cells.push(Cell.blank())
+        }
+    } else if cols < have {
+        while r.cells.len() > cols {
+            let _ = r.cells.pop() ?? Cell.blank()
+        }
+    }
+}
+
+/// Resize a detached list of rows to `target_rows` by `cols`.
+pub fn resize_rows(mut rows: Vec<Row>, target_rows: u64, cols: u64) {
+    let have_rows = rows.len()
+    let i: u64 = 0
+    while i < have_rows {
+        rows[i].set_cols(cols)
+        i = i + 1
+    }
+    if target_rows > have_rows {
+        let extra = target_rows - have_rows
+        for _ in 0..extra {
+            rows.push(Row.new(cols))
+        }
+    } else if target_rows < have_rows {
+        while rows.len() > target_rows {
+            let _ = rows.pop() ?? Row.new(cols)
+        }
+    }
+}
+
 /// Resize the grid, keeping the top-left content that still fits.
 pub fn Grid.resize(mut g: Grid, rows: u64, cols: u64) {
     let new_rows = if rows > 0 { rows } else { 1 }
@@ -242,6 +277,24 @@ fn Row.blank_from(mut r: Row, from: u64, to: u64) {
         r.cells[i] = Cell.blank()
         i = i + 1
     }
+}
+
+/// Replace the visible rows with a fresh blank screen and return the old rows.
+pub fn Grid.take_screen(mut g: Grid) -> Vec<Row> {
+    let fresh = Vec.new()
+    for _ in 0..g.rows_count {
+        fresh.push(Row.new(g.cols))
+    }
+    let prev = std.mem.replace(mut g.rows, move fresh)
+    g.cursor_row = 0
+    g.cursor_col = 0
+    g.reset_region()
+    prev
+}
+
+/// Put back rows captured by `take_screen`.
+pub fn Grid.put_screen(mut g: Grid, move rows: Vec<Row>) {
+    let _ = std.mem.replace(mut g.rows, move rows)
 }
 
 /// Erase display: 0 = cursor to end, 1 = start to cursor, 2/3 = everything.

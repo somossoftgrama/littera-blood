@@ -228,6 +228,19 @@ mod tests {
     }
 
     #[test]
+    fn alternate_screen_round_trip_through_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(3, 12);
+        term.feed(b"main");
+        term.feed(b"\x1b[?1049h");
+        assert_eq!(term.render()[0], "");
+        term.feed(b"alt");
+        assert_eq!(term.render()[0], "alt");
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.render()[0], "main");
+    }
+
+    #[test]
     fn cells_carry_colors() {
         let _rt = Runtime::enter();
         let mut term = Terminal::new(2, 8);

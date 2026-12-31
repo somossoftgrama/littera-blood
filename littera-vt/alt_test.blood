@@ -1,0 +1,67 @@
+namespace littera_vt
+
+test "alternate screen hides and restores the main screen" {
+    let t = Terminal.new(4, 16)
+    t.feed(b"main line\r\nsecond")
+
+    // Enter the alternate screen (what vim and less do).
+    t.feed(b"\x1b[?1049h")
+    assert t.alt
+    assert t.grid.rows[0].cells[0].ch == 32 // blank canvas
+
+    t.feed(b"\x1b[1;1Halt-screen text\x1b[2;1Hmore")
+    assert t.grid.rows[0].cells[0].ch == 97 // 'a'
+    assert t.grid.rows[1].cells[0].ch == 109 // 'm'
+
+    // Leave: the main screen comes back with its text and cursor.
+    t.feed(b"\x1b[?1049l")
+    assert !t.alt
+    assert t.grid.rows[0].cells[0].ch == 109 // 'm' of "main line"
+    assert t.grid.rows[1].cells[0].ch == 115 // 's' of "second"
+    let (r, c, _) = t.cursor()
+    assert r == 1
+    assert c == 6
+}
+
+test "alternate screen resets the scroll region" {
+    let t = Terminal.new(4, 16)
+    t.feed(b"\x1b[2;3r")
+    t.feed(b"\x1b[?1049h")
+    // Region is the full screen again inside the alt buffer.
+    t.feed(b"\x1b[4;1Hline\r\nnext")
+    assert t.grid.rows[3].cells[0].ch == 110 // 'n' of "next"
+    t.feed(b"\x1b[?1049l")
+    assert t.grid.top == 0
+    assert t.grid.bottom == 3
+}
+
+test "mode 47 also swaps screens" {
+    let t = Terminal.new(3, 8)
+    t.feed(b"keep")
+    t.feed(b"\x1b[?47h")
+    assert t.alt
+    assert t.grid.rows[0].cells[0].ch == 32
+    t.feed(b"\x1b[?47l")
+    assert !t.alt
+    assert t.grid.rows[0].cells[0].ch == 107 // 'k'
+}
+
+test "cursor save and restore" {
+    let t = Terminal.new(4, 16)
+    t.feed(b"\x1b[3;5H\x1b[?1048h\x1b[1;1H\x1b[?1048l")
+    let (r, c, _) = t.cursor()
+    assert r == 2
+    assert c == 4
+}
+
+test "resize during alternate screen keeps the main screen usable" {
+    let t = Terminal.new(4, 16)
+    t.feed(b"main")
+    t.feed(b"\x1b[?1049h")
+    t.resize(2, 8)
+    t.feed(b"\x1b[?1049l")
+    assert t.grid.rows_count == 2
+    assert t.grid.cols == 8
+    assert t.grid.rows[0].cells.len() == 8
+    assert t.grid.rows[0].cells[0].ch == 109 // 'm'
+}

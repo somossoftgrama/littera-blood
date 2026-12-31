@@ -23,6 +23,10 @@ pub struct Terminal {
     bg: u32,
     flags: u16,
     cursor_visible: bool,
+    alt: bool,
+    alt_rows: Vec<Row>,
+    saved_row: u64,
+    saved_col: u64,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -33,6 +37,10 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         bg: 0,
         flags: 0,
         cursor_visible: true,
+        alt: false,
+        alt_rows: Vec.new(),
+        saved_row: 0,
+        saved_col: 0,
     }
 }
 
@@ -44,6 +52,10 @@ pub fn Terminal.cursor(t: Terminal) -> (u64, u64, bool) {
 /// Resize the grid, keeping the content that still fits.
 pub fn Terminal.resize(mut t: Terminal, rows: u64, cols: u64) {
     t.grid.resize(rows, cols)
+    if t.alt {
+        // The stashed main screen has to match the new shape.
+        resize_rows(mut t.alt_rows, rows, cols)
+    }
 }
 
 /// Feed raw bytes into the terminal.
@@ -133,9 +145,50 @@ pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], cou
         let m = params[i]
         if m == 25 {
             t.cursor_visible = enable
+        } else if m == 47 || m == 1047 || m == 1049 {
+            // Alternate screen: full-screen apps get a clean canvas.
+            if enable && !t.alt {
+                t.enter_alt()
+            } else if !enable && t.alt {
+                t.leave_alt()
+            }
+        } else if m == 1048 {
+            if enable { t.save_cursor() } else { t.restore_cursor() }
         }
         i = i + 1
     }
+}
+
+/// Switch to the alternate screen, stashing the visible rows and cursor.
+pub fn Terminal.enter_alt(mut t: Terminal) {
+    let row = t.grid.cursor_row
+    let col = t.grid.cursor_col
+    let old = t.grid.take_screen()
+    t.alt_rows = old
+    t.saved_row = row
+    t.saved_col = col
+    t.alt = true
+}
+
+/// Return to the main screen with its rows and cursor intact.
+pub fn Terminal.leave_alt(mut t: Terminal) {
+    let prev = t.alt_rows.clone()
+    t.grid.put_screen(move prev)
+    t.alt_rows.clear()
+    t.grid.cursor_to(t.saved_row, t.saved_col)
+    t.grid.reset_region()
+    t.alt = false
+}
+
+/// Remember the cursor position (DECSC).
+pub fn Terminal.save_cursor(mut t: Terminal) {
+    t.saved_row = t.grid.cursor_row
+    t.saved_col = t.grid.cursor_col
+}
+
+/// Restore the cursor position (DECRC).
+pub fn Terminal.restore_cursor(mut t: Terminal) {
+    t.grid.cursor_to(t.saved_row, t.saved_col)
 }
 
 /// Apply a Select Graphic Rendition sequence.
