@@ -25,6 +25,7 @@ extern "C" {
     fn littera_vt_cwd(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_clipboard(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64;
+    fn littera_vt_mouse(handle: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -148,6 +149,13 @@ impl Terminal {
         let row = (v >> 40) as usize;
         let col = ((v >> 8) & 0xffff_ffff) as usize;
         (row, col, (v & 1) != 0)
+    }
+
+    /// Mouse reporting state from the core: (mode, sgr_encoding).
+    pub fn mouse_mode(&self) -> (u16, bool) {
+        let v = unsafe { littera_vt_mouse(self.handle) };
+        assert_no_trap("littera_vt_mouse");
+        ((v >> 8) as u16, (v & 1) != 0)
     }
 
     /// Change how many lines the scrollback keeps.
@@ -364,6 +372,17 @@ mod tests {
         assert_eq!(term.scroll(100), 5);
         term.set_scrollback(0);
         assert_eq!(term.scroll(0), 0);
+    }
+
+    #[test]
+    fn mouse_modes_cross_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(3, 10);
+        assert_eq!(term.mouse_mode(), (0, false));
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(term.mouse_mode(), (1000, true));
+        term.feed(b"\x1b[?1000l");
+        assert_eq!(term.mouse_mode().0, 0);
     }
 
     #[test]

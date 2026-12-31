@@ -71,6 +71,28 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
     }
 }
 
+/// Encode a mouse report: SGR (`\x1b[<b;c;rM`) or legacy X10 bytes.
+/// `code` is the xterm button code (0 left, 1 middle, 2 right, 64/65 wheel,
+/// plus 32 for motion). `release` makes it a button-up.
+pub fn encode_mouse(code: u8, col: usize, row: usize, release: bool, sgr: bool) -> Vec<u8> {
+    let c = (col + 1).min(223);
+    let r = (row + 1).min(223);
+    if sgr {
+        let terminator = if release { 'm' } else { 'M' };
+        format!("\x1b[<{code};{c};{r}{terminator}").into_bytes()
+    } else {
+        let cb = if release { 3u8 } else { code };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.wrapping_add(cb),
+            (32 + c) as u8,
+            (32 + r) as u8,
+        ]
+    }
+}
+
 /// Geometry of one tab slot in the bar, in grid columns.
 #[derive(Debug, PartialEq)]
 pub struct TabSlot {
@@ -224,6 +246,8 @@ struct App {
     rename: Option<String>,
     /// When a quit was requested with shells still running.
     pending_exit: Option<Instant>,
+    /// Button held during a reported drag (xterm button code).
+    held_button: Option<u8>,
 }
 
 impl App {
@@ -498,6 +522,34 @@ impl App {
                 tab.pty.write(text.as_bytes());
             }
         }
+    }
+
+    /// Mouse reporting state of the active tab.
+    fn mouse_state(&self) -> (u16, bool) {
+        self.active_tab()
+            .map(|t| t.term.mouse_mode())
+            .unwrap_or((0, false))
+    }
+
+    /// Send a mouse report to the shell when the program asked for one.
+    /// Returns true when the event was consumed by reporting.
+    fn report_mouse(&mut self, code: u8, release: bool) -> bool {
+        let (mode, sgr) = self.mouse_state();
+        if mode == 0 || self.mods.shift_key() {
+            return false;
+        }
+        let (x, y) = self.cursor_pos;
+        let Some((row, col)) = self.cell_at(x, y) else {
+            return false;
+        };
+        // Row 0 is the tab bar while it is showing.
+        let shift = if self.tabs.len() > 1 { 1 } else { 0 };
+        let row = row.saturating_sub(shift);
+        let bytes = encode_mouse(code, col, row, release, sgr);
+        if let Some(tab) = self.active_tab() {
+            tab.pty.write(&bytes);
+        }
+        true
     }
 
     /// Copy and paste shortcuts; returns true when the key was consumed.
@@ -782,6 +834,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // Wheel reports go to the program when mouse reporting is on.
+                if self.mouse_state().0 != 0 {
+                    let up = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y > 0.0,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => p.y > 0.0,
+                    };
+                    self.report_mouse(if up { 64 } else { 65 }, false);
+                    return;
+                }
                 let mult = self.settings.mouse.scroll_multiplier.max(1) as f32;
                 let lines = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => (y * mult).round() as i64,
@@ -797,6 +858,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                // Programs that asked for mouse reporting get the click first.
+                let code = match button {
+                    winit::event::MouseButton::Left => Some(0u8),
+                    winit::event::MouseButton::Middle => Some(1),
+                    winit::event::MouseButton::Right => Some(2),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    let release = state == ElementState::Released;
+                    if self.report_mouse(code, release) {
+                        self.held_button = if release { None } else { Some(code) };
+                        return;
+                    }
+                }
                 if button == winit::event::MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
@@ -840,6 +915,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
+                let (mode, _) = self.mouse_state();
+                if mode == 1002 || mode == 1003 {
+                    if let Some(button) = self.held_button {
+                        // Motion is reported as button + 32.
+                        self.report_mouse(32 + button, false);
+                    }
+                }
                 if self.dragging {
                     if let (Some(cell), Some((anchor, _))) =
                         (self.cell_at(position.x, position.y), self.selection)
@@ -943,6 +1025,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         cursor_pos: (0.0, 0.0),
         rename: None,
         pending_exit: None,
+        held_button: None,
     };
     event_loop
         .run_app(&mut app)
@@ -983,6 +1066,68 @@ mod tests {
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(encode_key(&key("c"), None, true, ctrl), Some(vec![0x03]));
         assert_eq!(encode_key(&key("d"), None, true, ctrl), Some(vec![0x04]));
+    }
+
+    #[test]
+    fn mouse_reports_use_sgr_when_requested() {
+        // Left press at row 2, column 4 (zero based -> 1 based 3;5).
+        assert_eq!(encode_mouse(0, 4, 2, false, true), b"\x1b[<0;5;3M");
+        assert_eq!(encode_mouse(0, 4, 2, true, true), b"\x1b[<0;5;3m");
+        // Wheel up and down.
+        assert_eq!(encode_mouse(64, 0, 0, false, true), b"\x1b[<64;1;1M");
+        assert_eq!(encode_mouse(65, 0, 0, false, true), b"\x1b[<65;1;1M");
+        // Right button.
+        assert_eq!(encode_mouse(2, 9, 9, false, true), b"\x1b[<2;10;10M");
+        // Motion carries +32.
+        assert_eq!(encode_mouse(32, 1, 1, false, true), b"\x1b[<32;2;2M");
+    }
+
+    #[test]
+    fn mouse_reports_fall_back_to_x10_bytes() {
+        // Left press at 1;1 -> ESC [ M 32 33 33.
+        assert_eq!(
+            encode_mouse(0, 0, 0, false, false),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        // Release is button code 3.
+        assert_eq!(
+            encode_mouse(0, 0, 0, true, false),
+            vec![0x1b, b'[', b'M', 35, 33, 33]
+        );
+        // Coordinates clamp so the legacy byte stays representable (32 + 223).
+        let far = encode_mouse(0, 500, 500, false, false);
+        assert_eq!(far[4], 255);
+        assert_eq!(far[5], 255);
+    }
+
+    #[test]
+    fn mouse_report_round_trips_through_a_pty() {
+        if cfg!(windows) {
+            return; // The shell command below assumes a Unix `sh`.
+        }
+        let mut pty = match Pty::spawn_with_args("/bin/sh", &["-c", "stty raw -echo; cat"], 20, 4) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let rx = pty.take_output().unwrap();
+        // Give the shell a moment to turn echo off before sending the report.
+        std::thread::sleep(Duration::from_millis(400));
+        let report = encode_mouse(0, 4, 2, false, true);
+        pty.write(&report);
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !seen.windows(report.len()).any(|w| w == report.as_slice())
+        {
+            if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+                seen.extend_from_slice(&chunk);
+            }
+        }
+        assert!(
+            seen.windows(report.len()).any(|w| w == report.as_slice()),
+            "expected the mouse report back, got {:?}",
+            String::from_utf8_lossy(&seen)
+        );
     }
 
     #[test]

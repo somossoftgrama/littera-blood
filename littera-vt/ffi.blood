@@ -94,6 +94,22 @@ pub fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64 {
     1
 }
 
+/// Mouse reporting state packed as (mode << 8) | sgr.
+/// Exported as `littera_vt_mouse` for C/Rust FFI.
+@export("littera_vt_mouse")
+pub fn littera_vt_mouse(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let (mode, sgr) = term.mouse()
+    let flag = if sgr { 1u64 } else { 0u64 }
+    std.hot.box_restore<Terminal>(move lease, move term)
+    (mode.to_u64() << 8u64) | flag
+}
+
 /// Cursor position packed as (row << 40) | (col << 8) | visible.
 /// Exported as `littera_vt_cursor` for C/Rust FFI.
 @export("littera_vt_cursor")

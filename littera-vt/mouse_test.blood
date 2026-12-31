@@ -1,0 +1,36 @@
+namespace littera_vt
+
+test "mouse reporting is off by default" {
+    let t = Terminal.new(4, 12)
+    let (mode, sgr) = t.mouse()
+    assert mode == 0
+    assert !sgr
+}
+
+test "private modes enable and disable mouse reporting" {
+    let t = Terminal.new(4, 12)
+    t.feed(b"\x1b[?1000h")
+    assert t.mouse().0 == 1000
+    t.feed(b"\x1b[?1002h")
+    assert t.mouse().0 == 1002
+    t.feed(b"\x1b[?1003h")
+    assert t.mouse().0 == 1003
+    t.feed(b"\x1b[?1003l")
+    assert t.mouse().0 == 0
+}
+
+test "sgr encoding flag follows mode 1006" {
+    let t = Terminal.new(4, 12)
+    t.feed(b"\x1b[?1000h\x1b[?1006h")
+    let (mode, sgr) = t.mouse()
+    assert mode == 1000
+    assert sgr
+    t.feed(b"\x1b[?1006l")
+    assert !t.mouse().1
+}
+
+test "mouse mode does not break text output" {
+    let t = Terminal.new(4, 12)
+    t.feed(b"\x1b[?1000hhello")
+    assert t.grid.visible_cell(0, 0).ch == 104 // 'h'
+}

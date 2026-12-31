@@ -26,6 +26,12 @@ pub struct Terminal {
     clipboard: Vec<u8>,
     pending_ch: u32,
     pending_need: u64,
+    /// Mouse reporting mode: 0 off, 1000 clicks, 1002 drag, 1003 any event.
+    mouse_mode: u16,
+    /// SGR extended mouse coordinates (`?1006h`).
+    mouse_sgr: bool,
+    /// Wheel events reported? Tracks `?1000h` style reporting for the wheel.
+    mouse_wheel: bool,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -45,7 +51,15 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         clipboard: Vec.new(),
         pending_ch: 0,
         pending_need: 0,
+        mouse_mode: 0,
+        mouse_sgr: false,
+        mouse_wheel: false,
     }
+}
+
+/// Mouse reporting state: (mode, sgr_encoding).
+pub fn Terminal.mouse(t: Terminal) -> (u16, bool) {
+    (t.mouse_mode, t.mouse_sgr)
 }
 
 /// Cursor position and visibility as (row, col, visible).
@@ -209,6 +223,14 @@ pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], cou
             } else if !enable && t.alt {
                 t.leave_alt()
             }
+        } else if m == 1000 || m == 1002 || m == 1003 {
+            t.mouse_mode = if enable { m } else { 0 }
+            t.mouse_wheel = enable
+        } else if m == 1006 {
+            t.mouse_sgr = enable
+        } else if m == 1015 {
+            // urxvt encoding: treat like plain reporting without SGR.
+            t.mouse_sgr = false
         } else if m == 1048 {
             if enable { t.save_cursor() } else { t.restore_cursor() }
         }
