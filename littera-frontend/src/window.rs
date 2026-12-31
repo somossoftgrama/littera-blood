@@ -11,10 +11,90 @@ use winit::window::{Window, WindowId};
 use crate::gpu::GpuRenderer;
 use crate::pty::Pty;
 use crate::render::Theme;
-use crate::{Runtime, Terminal};
+use crate::{Cell, Runtime, Terminal};
 
 enum UserEvent {
-    Output(Vec<u8>),
+    Output { tab: u64, bytes: Vec<u8> },
+}
+
+/// One tab: its Blood terminal, its shell and the title the shell reports.
+struct Tab {
+    id: u64,
+    term: Terminal,
+    pty: Pty,
+    title: String,
+}
+
+/// Tab-level shortcuts, kept pure so they can be tested.
+#[derive(Debug, PartialEq)]
+pub enum TabAction {
+    New,
+    Close,
+    Next,
+    Prev,
+}
+
+/// Map a key press to a tab action, if it is one.
+pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction> {
+    let cmd = mods.super_key();
+    let ctrl = mods.control_key();
+    let shift = mods.shift_key();
+    match logical_key {
+        Key::Character(s) if s.eq_ignore_ascii_case("t") && (cmd || (ctrl && shift)) => {
+            Some(TabAction::New)
+        }
+        Key::Character(s) if s.eq_ignore_ascii_case("w") && (cmd || (ctrl && shift)) => {
+            Some(TabAction::Close)
+        }
+        Key::Named(NamedKey::Tab) if ctrl => Some(if shift {
+            TabAction::Prev
+        } else {
+            TabAction::Next
+        }),
+        Key::Named(NamedKey::PageDown) if ctrl => Some(TabAction::Next),
+        Key::Named(NamedKey::PageUp) if ctrl => Some(TabAction::Prev),
+        Key::Character(s) if s == "]" && cmd && shift => Some(TabAction::Next),
+        Key::Character(s) if s == "[" && cmd && shift => Some(TabAction::Prev),
+        _ => None,
+    }
+}
+
+/// Build the tab bar as one grid row: active tab highlighted, others muted.
+pub fn tab_bar_row(titles: &[String], active: usize, cols: usize) -> Vec<Cell> {
+    const BG_ACTIVE: u32 = 0x2d4f6b;
+    const BG_IDLE: u32 = 0x1b2230;
+    const FG_ACTIVE: u32 = 0xffffff;
+    const FG_IDLE: u32 = 0x9aa4b2;
+    let mut cells = Vec::with_capacity(cols);
+    for (i, title) in titles.iter().enumerate() {
+        let is_active = i == active;
+        let (bg, fg) = if is_active {
+            (BG_ACTIVE, FG_ACTIVE)
+        } else {
+            (BG_IDLE, FG_IDLE)
+        };
+        let label = format!(" {} {} ", i + 1, title);
+        for ch in label.chars() {
+            if cells.len() < cols {
+                cells.push(Cell {
+                    ch: ch as u32,
+                    fg,
+                    bg,
+                    flags: 0,
+                });
+            }
+        }
+    }
+    while cells.len() < cols {
+        cells.push(Cell {
+            ch: ' ' as u32,
+            fg: FG_IDLE,
+            bg: BG_IDLE,
+            flags: 0,
+        });
+    }
+    cells.truncate(cols);
+    cells
 }
 
 /// Encode a key press into the bytes a terminal expects.
@@ -67,8 +147,9 @@ struct App {
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
     gpu: Option<GpuRenderer>,
-    term: Option<Terminal>,
-    pty: Option<Pty>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
     _runtime: Option<Runtime>,
     mods: ModifiersState,
     window_title: String,
@@ -79,6 +160,100 @@ struct App {
 }
 
 impl App {
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    /// Rows available to terminals: one less when the tab bar is showing.
+    fn grid_rows_for(&self, height: u32, cell_h: f32) -> usize {
+        let total = ((height as f32 / cell_h).floor() as usize).max(2);
+        if self.tabs.len() > 1 {
+            total.saturating_sub(1).max(1)
+        } else {
+            total
+        }
+    }
+
+    /// Spawn a shell in a new tab with its own Blood terminal and PTY bridge.
+    fn spawn_tab(&mut self, cols: usize, rows: usize) -> Option<Tab> {
+        let term = Terminal::new(rows, cols);
+        let mut pty = Pty::spawn(&self.shell, cols as u16, rows as u16).ok()?;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        if let Some(rx) = pty.take_output() {
+            let proxy = self.proxy.clone();
+            std::thread::Builder::new()
+                .name(format!("littera-pty-bridge-{id}"))
+                .spawn(move || {
+                    while let Ok(chunk) = rx.recv() {
+                        if proxy
+                            .send_event(UserEvent::Output {
+                                tab: id,
+                                bytes: chunk,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .ok();
+        }
+        Some(Tab {
+            id,
+            term,
+            pty,
+            title: "shell".to_string(),
+        })
+    }
+
+    /// Open a new tab and focus it.
+    fn new_tab(&mut self) {
+        let (Some(gpu), Some(config)) = (self.gpu.as_ref(), self.config.as_ref()) else {
+            return;
+        };
+        let (cell_w, cell_h) = gpu.cell_size();
+        let cols = ((config.width as f32 / cell_w).floor() as usize).max(8);
+        let rows = self.grid_rows_for(config.height, cell_h);
+        if let Some(tab) = self.spawn_tab(cols, rows) {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.selection = None;
+            // The bar just appeared: every terminal loses a row.
+            self.sync_grid_size();
+        }
+    }
+
+    /// Close a tab and pick a neighbour as the new focus.
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+        self.selection = None;
+        self.window_title.clear();
+        self.sync_grid_size();
+        self.sync_window_title();
+    }
+
+    fn switch_tab(&mut self, delta: isize) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let n = self.tabs.len() as isize;
+        self.active = (((self.active as isize + delta) % n + n) % n) as usize;
+        self.selection = None;
+        self.window_title.clear();
+        self.sync_window_title();
+    }
+
     fn resize_surface(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -100,14 +275,11 @@ impl App {
         };
         let (cell_w, cell_h) = gpu.cell_size();
         let cols = ((config.width as f32 / cell_w).floor() as usize).max(8);
-        let rows = ((config.height as f32 / cell_h).floor() as usize).max(2);
-        let Some(term) = self.term.as_mut() else {
-            return;
-        };
-        if cols != term.cols() || rows != term.rows() {
-            term.resize(rows, cols);
-            if let Some(pty) = self.pty.as_ref() {
-                pty.resize(cols as u16, rows as u16);
+        let rows = self.grid_rows_for(config.height, cell_h);
+        for tab in self.tabs.iter_mut() {
+            if cols != tab.term.cols() || rows != tab.term.rows() {
+                tab.term.resize(rows, cols);
+                tab.pty.resize(cols as u16, rows as u16);
             }
         }
     }
@@ -134,10 +306,14 @@ impl App {
         let Some((r0, c0, r1, c1)) = self.selection_bounds() else {
             return;
         };
-        let Some(term) = self.term.as_ref() else {
+        let Some(tab) = self.active_tab() else {
             return;
         };
-        let text = term.text_range(r0, c0, r1, c1);
+        // The tab bar occupies row 0 while it is visible.
+        let shift = if self.tabs.len() > 1 { 1 } else { 0 };
+        let text = tab
+            .term
+            .text_range(r0.saturating_sub(shift), c0, r1.saturating_sub(shift), c1);
         if text.is_empty() {
             return;
         }
@@ -151,8 +327,8 @@ impl App {
             return;
         };
         if let Ok(text) = cb.get_text() {
-            if let Some(pty) = self.pty.as_ref() {
-                pty.write(text.as_bytes());
+            if let Some(tab) = self.active_tab() {
+                tab.pty.write(text.as_bytes());
             }
         }
     }
@@ -180,14 +356,24 @@ impl App {
 
     /// Apply a title set by the program through OSC 0/2.
     fn sync_window_title(&mut self) {
-        let Some(term) = self.term.as_ref() else {
+        let Some(tab) = self.active_tab() else {
             return;
         };
-        let title = term.title();
-        if title.is_empty() || title == self.window_title {
+        let reported = tab.term.title();
+        let base = if reported.is_empty() {
+            self.tabs[self.active].title.clone()
+        } else {
+            reported
+        };
+        if base == self.window_title {
             return;
         }
-        self.window_title = title.clone();
+        self.window_title = base.clone();
+        let title = if self.tabs.len() > 1 {
+            format!("{base} ({}/{})", self.active + 1, self.tabs.len())
+        } else {
+            base
+        };
         if let Some(window) = self.window.as_ref() {
             window.set_title(&title);
         }
@@ -195,10 +381,10 @@ impl App {
 
     /// Push an OSC 52 clipboard payload to the system clipboard.
     fn sync_clipboard(&mut self) {
-        let Some(term) = self.term.as_ref() else {
+        let Some(tab) = self.active_tab() else {
             return;
         };
-        let payload = term.take_clipboard();
+        let payload = tab.term.take_clipboard();
         if payload.is_empty() {
             return;
         }
@@ -212,9 +398,11 @@ impl App {
 
     fn redraw(&mut self) {
         let bounds = self.selection_bounds();
-        let (Some(gpu), Some(term), Some(config), Some(surface)) = (
+        let show_bar = self.tabs.len() > 1;
+        let bars: Vec<String> = self.tabs.iter().map(|t| t.title.clone()).collect();
+        let active = self.active;
+        let (Some(gpu), Some(config), Some(surface)) = (
             self.gpu.as_mut(),
-            self.term.as_mut(),
             self.config.as_ref(),
             self.surface.as_ref(),
         ) else {
@@ -234,12 +422,30 @@ impl App {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let cells = term.snapshot();
-        let (crow, ccol, cvis) = term.cursor();
-        let scroll_view = term.scroll(0);
-        gpu.set_selection(bounds);
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return;
+        };
+        let cols = tab.term.cols();
+        let rows = tab.term.rows();
+        let (crow, ccol, cvis) = tab.term.cursor();
+        let scroll_view = tab.term.scroll(0);
+        let grid = tab.term.snapshot();
+
+        let (cells, total_rows, shift) = if show_bar {
+            let mut all = tab_bar_row(&bars, active, cols);
+            all.extend_from_slice(&grid);
+            (all, rows + 1, 1usize)
+        } else {
+            (grid, rows, 0usize)
+        };
+
+        gpu.set_selection(
+            bounds.map(|(r0, c0, r1, c1)| {
+                (r0.saturating_sub(shift), c0, r1.saturating_sub(shift), c1)
+            }),
+        );
         gpu.set_cursor(if cvis && scroll_view == 0 {
-            Some((crow, ccol))
+            Some((crow + shift, ccol))
         } else {
             None
         });
@@ -248,8 +454,8 @@ impl App {
             config.width,
             config.height,
             &cells,
-            term.cols(),
-            term.rows(),
+            cols,
+            total_rows,
             Theme::default(),
         );
         if let Some(gpu) = self.gpu.as_ref() {
@@ -331,50 +537,42 @@ impl ApplicationHandler<UserEvent> for App {
         let cols = ((size.width as f32 / cell_w).floor() as usize).max(8);
         let rows = ((size.height as f32 / cell_h).floor() as usize).max(2);
 
-        let term = Terminal::new(rows, cols);
-        let pty = match Pty::spawn(&self.shell, cols as u16, rows as u16) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("cannot spawn {}: {e}", self.shell);
-                event_loop.exit();
-                return;
-            }
-        };
-        if let Some(rx) = {
-            let mut pty = pty;
-            let rx = pty.take_output();
-            self.pty = Some(pty);
-            rx
-        } {
-            let proxy = self.proxy.clone();
-            std::thread::Builder::new()
-                .name("littera-pty-bridge".into())
-                .spawn(move || {
-                    while let Ok(chunk) = rx.recv() {
-                        if proxy.send_event(UserEvent::Output(chunk)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .ok();
-        }
-
         self.window = Some(window.clone());
         self.surface = Some(surface);
         self.config = Some(surface_config);
         self.gpu = Some(gpu);
-        self.term = Some(term);
         self._runtime = Some(Runtime::enter());
+
+        match self.spawn_tab(cols, rows) {
+            Some(tab) => self.tabs.push(tab),
+            None => {
+                eprintln!("cannot spawn {}", self.shell);
+                event_loop.exit();
+                return;
+            }
+        }
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Output(bytes) => {
-                if let Some(term) = self.term.as_mut() {
-                    term.feed(&bytes);
+            UserEvent::Output { tab, bytes } => {
+                let mut touched_active = false;
+                if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    slot.term.feed(&bytes);
+                    // Keep the tab label in sync with the title the shell set.
+                    let reported = slot.term.title();
+                    if !reported.is_empty() {
+                        slot.title = reported;
+                    }
+                    touched_active =
+                        slot.id == self.tabs.get(self.active).map(|t| t.id).unwrap_or(0);
                 }
-                self.sync_window_title();
-                self.sync_clipboard();
+                if touched_active {
+                    self.sync_window_title();
+                    self.sync_clipboard();
+                } else if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -403,8 +601,8 @@ impl ApplicationHandler<UserEvent> for App {
                     winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as i64,
                 };
                 if lines != 0 {
-                    if let Some(term) = self.term.as_mut() {
-                        term.scroll(lines);
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.term.scroll(lines);
                     }
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
@@ -446,19 +644,36 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
-                if key_event.state == ElementState::Pressed && self.handle_clipboard_key(&key_event)
-                {
+                let pressed = key_event.state == ElementState::Pressed;
+                if pressed && self.handle_clipboard_key(&key_event) {
                     return;
                 }
-                let pressed = key_event.state == ElementState::Pressed;
+                if pressed {
+                    if let Some(action) = tab_shortcut(&key_event.logical_key, self.mods) {
+                        match action {
+                            TabAction::New => self.new_tab(),
+                            TabAction::Close => self.close_tab(self.active),
+                            TabAction::Next => self.switch_tab(1),
+                            TabAction::Prev => self.switch_tab(-1),
+                        }
+                        if self.tabs.is_empty() {
+                            event_loop.exit();
+                            return;
+                        }
+                        if let Some(window) = self.window.as_ref() {
+                            window.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 if let Some(bytes) = encode_key(
                     &key_event.logical_key,
                     key_event.text.as_deref(),
                     pressed,
                     self.mods,
                 ) {
-                    if let Some(pty) = self.pty.as_ref() {
-                        pty.write(&bytes);
+                    if let Some(tab) = self.active_tab() {
+                        tab.pty.write(&bytes);
                     }
                 }
             }
@@ -480,8 +695,9 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         surface: None,
         config: None,
         gpu: None,
-        term: None,
-        pty: None,
+        tabs: Vec::new(),
+        active: 0,
+        next_tab_id: 1,
         _runtime: None,
         mods: ModifiersState::empty(),
         window_title: String::new(),
@@ -529,6 +745,76 @@ mod tests {
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(encode_key(&key("c"), None, true, ctrl), Some(vec![0x03]));
         assert_eq!(encode_key(&key("d"), None, true, ctrl), Some(vec![0x04]));
+    }
+
+    #[test]
+    fn tab_shortcuts_map_by_platform() {
+        let none = ModifiersState::empty();
+        // macOS style.
+        assert_eq!(
+            tab_shortcut(&Key::Character("t".into()), ModifiersState::SUPER),
+            Some(TabAction::New)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("w".into()), ModifiersState::SUPER),
+            Some(TabAction::Close)
+        );
+        // Windows/Linux style.
+        assert_eq!(
+            tab_shortcut(
+                &Key::Character("t".into()),
+                ModifiersState::CONTROL | ModifiersState::SHIFT
+            ),
+            Some(TabAction::New)
+        );
+        // Cycling.
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::Tab), ModifiersState::CONTROL),
+            Some(TabAction::Next)
+        );
+        assert_eq!(
+            tab_shortcut(
+                &Key::Named(NamedKey::Tab),
+                ModifiersState::CONTROL | ModifiersState::SHIFT
+            ),
+            Some(TabAction::Prev)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::PageDown), ModifiersState::CONTROL),
+            Some(TabAction::Next)
+        );
+        // Plain typing is not a tab action.
+        assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn tab_bar_row_highlights_the_active_tab() {
+        let titles = vec!["zsh".to_string(), "vim".to_string()];
+        let row = tab_bar_row(&titles, 1, 20);
+        assert_eq!(row.len(), 20);
+        let text: String = row
+            .iter()
+            .map(|c| char::from_u32(c.ch).unwrap_or(' '))
+            .collect();
+        assert!(text.starts_with(" 1 zsh  2 vim "));
+        // Active tab cells (the " 2 vim " block) use the highlight background.
+        let active_start = text.find("2 vim").unwrap();
+        assert_eq!(row[active_start].bg, 0x2d4f6b);
+        // Inactive tab cells use the muted background.
+        let idle_start = text.find("1 zsh").unwrap();
+        assert_eq!(row[idle_start].bg, 0x1b2230);
+    }
+
+    #[test]
+    fn tab_bar_row_fills_short_bars_and_truncates_long_ones() {
+        let titles = vec!["one".to_string()];
+        let wide = tab_bar_row(&titles, 0, 16);
+        assert_eq!(wide.len(), 16);
+        assert_eq!(wide[15].ch, ' ' as u32);
+
+        let many: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
+        let narrow = tab_bar_row(&many, 0, 10);
+        assert_eq!(narrow.len(), 10);
     }
 
     #[test]
