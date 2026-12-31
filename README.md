@@ -1,26 +1,16 @@
-# littera-vt (Blood)
 
-High-performance, zero-allocation ANSI/VT100 terminal parser written in the [Blood](https://github.com/anomalyco/blood) systems programming language.
+## Platform support
 
-This package is the first phase of porting the core engine of [littera](https://github.com/somossoftgrama/littera) to Blood.
+Continuous integration builds and packages the core + frontend for:
 
-## Features
+| Target | Status |
+|---|---|
+| Linux x86_64 | tested and packaged (`littera-blood-<version>-x86_64-unknown-linux-gnu.tar.gz`) |
+| Linux arm64 | tested and packaged (`littera-blood-<version>-aarch64-unknown-linux-gnu.tar.gz`) |
+| macOS arm64 | tested and packaged (`littera-blood-<version>-arm64-apple-darwin.dmg`) |
+| Windows x86_64 | blocked by the Blood toolchain: 0.0.23 ships no Windows toolchain, and `--emit staticlib` supports Linux ELF and arm64 Apple only |
+| macOS x86_64 | blocked by the Blood toolchain: `--emit staticlib` refuses `macos-x64` |
 
-- **Zero-allocation state machine**: Processes raw terminal bytes with minimal memory overhead.
-- **Strict ownership**: Built with Blood's ownership model to guarantee memory safety without a garbage collector.
-- **Property-tested**: Uses Blood's built-in `std.Tape` fuzzing engine to verify state transitions against malformed or malicious byte streams.
-
-## Development
-
-Requires the Blood compiler (`blood` >= 0.0.23) and Clang 16+.
-
-```bash
-# Check syntax and ownership
-blood check
-
-# Run tests
-blood test
-
-# Run statistical benchmarks
-blood bench
-```
+When Blood adds a Windows toolchain and an x86_64 Apple staticlib, the matrix in
+`.github/workflows/ci.yml` gets those two entries and the packaging scripts pick
+them up with no code changes.

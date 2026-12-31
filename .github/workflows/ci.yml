@@ -98,28 +98,6 @@ jobs:
           cd littera-frontend
           cargo test
 
-  windows-probe:
-    name: windows probe
-    runs-on: windows-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Blood toolchain
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          "$HOME/.blood/bin/blood" --version
-
-      - name: Try to build the core for Windows
-        continue-on-error: true
-        run: |
-          mkdir -p dist/core/win
-          cd littera-vt
-          blood build littera_vt.littera_vt_new --emit cdylib --target windows-x64 -o "$GITHUB_WORKSPACE/dist/core/win/littera_vt.dll" || echo "cdylib failed"
-          ls -l "$GITHUB_WORKSPACE/dist/core/win"
-
   package:
     name: package (${{ matrix.name }})
     needs: [blood, rust]
