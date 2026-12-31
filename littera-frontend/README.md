@@ -55,3 +55,20 @@ Cascadia Mono / Cascadia Code / Consolas on Windows, Menlo / Monaco / SF Mono
 on macOS (SF Mono is loaded from the Terminal.app bundle when present), and
 DejaVu Sans Mono / Liberation Mono / Ubuntu Mono on Linux. An empty family name
 means "pick the platform default".
+
+## Tabs and shortcuts
+
+| Action | macOS | Linux / Windows |
+|---|---|---|
+| New tab | Cmd+T | Ctrl+Shift+T |
+| Close tab | Cmd+W | Ctrl+Shift+W |
+| Next tab | Ctrl+Tab, Cmd+Shift+], Ctrl+PageDown | Ctrl+Tab, Ctrl+PageDown |
+| Previous tab | Ctrl+Shift+Tab, Cmd+Shift+[, Ctrl+PageUp | Ctrl+Shift+Tab, Ctrl+PageUp |
+| Rename tab | F2 | F2 |
+| Quit | Cmd+Q | Ctrl+Shift+Q |
+| Copy selection | Cmd+C | Ctrl+Shift+C |
+| Paste | Cmd+V | Ctrl+Shift+V, Shift+Insert |
+
+Clicking a tab switches to it and clicking its `x` closes it. Closing the window
+or the last tab while a shell is still running asks for a second press within
+three seconds.

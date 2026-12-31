@@ -1,6 +1,7 @@
 //! Live window: winit event loop, wgpu surface, PTY and the blood core.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -23,6 +24,10 @@ struct Tab {
     term: Terminal,
     pty: Pty,
     title: String,
+    /// True once the user renamed the tab: OSC titles stop overriding it.
+    manual_title: bool,
+    /// The shell exited; the tab holds its last screen.
+    exited: bool,
 }
 
 /// Tab-level shortcuts, kept pure so they can be tested.
@@ -32,6 +37,8 @@ pub enum TabAction {
     Close,
     Next,
     Prev,
+    Quit,
+    Rename,
 }
 
 /// Map a key press to a tab action, if it is one.
@@ -55,8 +62,56 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
         Key::Named(NamedKey::PageUp) if ctrl => Some(TabAction::Prev),
         Key::Character(s) if s == "]" && cmd && shift => Some(TabAction::Next),
         Key::Character(s) if s == "[" && cmd && shift => Some(TabAction::Prev),
+        Key::Character(s) if s.eq_ignore_ascii_case("q") && (cmd || (ctrl && shift)) => {
+            Some(TabAction::Quit)
+        }
+        Key::Named(NamedKey::F2) => Some(TabAction::Rename),
         _ => None,
     }
+}
+
+/// Geometry of one tab slot in the bar, in grid columns.
+#[derive(Debug, PartialEq)]
+pub struct TabSlot {
+    /// First column of the slot.
+    pub start: usize,
+    /// How many columns the slot spans.
+    pub width: usize,
+    /// Column of the close mark (`x`).
+    pub close: usize,
+}
+
+/// Split the bar row into equal slots, one per tab, matching the rust build.
+pub fn tab_bar_layout(cols: usize, count: usize) -> Vec<TabSlot> {
+    if count == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let slot_w = (cols / count).max(3);
+    (0..count)
+        .map(|i| {
+            let start = i * slot_w;
+            let width = slot_w.min(cols.saturating_sub(start));
+            let close = start + width.saturating_sub(1).max(1);
+            TabSlot {
+                start,
+                width,
+                close,
+            }
+        })
+        .collect()
+}
+
+/// Hit-test a bar cell: returns the tab index and whether the close mark was hit.
+pub fn tab_bar_hit(cols: usize, count: usize, col: usize, row: usize) -> Option<(usize, bool)> {
+    if row != 0 {
+        return None;
+    }
+    for (i, slot) in tab_bar_layout(cols, count).iter().enumerate() {
+        if col >= slot.start && col < slot.start + slot.width {
+            return Some((i, col == slot.close));
+        }
+    }
+    None
 }
 
 /// Build the tab bar as one grid row: active tab highlighted, others muted.
@@ -65,35 +120,40 @@ pub fn tab_bar_row(titles: &[String], active: usize, cols: usize) -> Vec<Cell> {
     const BG_IDLE: u32 = 0x1b2230;
     const FG_ACTIVE: u32 = 0xffffff;
     const FG_IDLE: u32 = 0x9aa4b2;
-    let mut cells = Vec::with_capacity(cols);
+    let slots = tab_bar_layout(cols, titles.len());
+    let mut cells: Vec<Cell> = (0..cols)
+        .map(|_| Cell {
+            ch: ' ' as u32,
+            fg: FG_IDLE,
+            bg: BG_IDLE,
+            flags: 0,
+        })
+        .collect();
     for (i, title) in titles.iter().enumerate() {
+        let Some(slot) = slots.get(i) else { break };
         let is_active = i == active;
         let (bg, fg) = if is_active {
             (BG_ACTIVE, FG_ACTIVE)
         } else {
             (BG_IDLE, FG_IDLE)
         };
-        let label = format!(" {} {} ", i + 1, title);
-        for ch in label.chars() {
-            if cells.len() < cols {
-                cells.push(Cell {
-                    ch: ch as u32,
-                    fg,
-                    bg,
-                    flags: 0,
-                });
+        // Fill the whole slot so the highlight spans its width.
+        for col in slot.start..(slot.start + slot.width).min(cols) {
+            cells[col].bg = bg;
+            cells[col].fg = fg;
+        }
+        let label = format!("{} {}", i + 1, title);
+        let room = slot.close.saturating_sub(slot.start + 1);
+        for (k, ch) in label.chars().take(room).enumerate() {
+            let col = slot.start + 1 + k;
+            if col < cols && col < slot.close {
+                cells[col].ch = ch as u32;
             }
         }
+        if slot.close < cols {
+            cells[slot.close].ch = 'x' as u32;
+        }
     }
-    while cells.len() < cols {
-        cells.push(Cell {
-            ch: ' ' as u32,
-            fg: FG_IDLE,
-            bg: BG_IDLE,
-            flags: 0,
-        });
-    }
-    cells.truncate(cols);
     cells
 }
 
@@ -157,6 +217,10 @@ struct App {
     selection: Option<((usize, usize), (usize, usize))>,
     dragging: bool,
     cursor_pos: (f64, f64),
+    /// Inline editor content while renaming the active tab (F2).
+    rename: Option<String>,
+    /// When a quit was requested with shells still running.
+    pending_exit: Option<Instant>,
 }
 
 impl App {
@@ -208,7 +272,101 @@ impl App {
             term,
             pty,
             title: "shell".to_string(),
+            manual_title: false,
+            exited: false,
         })
+    }
+
+    /// True while any shell is still alive.
+    fn any_running(&mut self) -> bool {
+        let mut running = false;
+        for tab in self.tabs.iter_mut() {
+            if !tab.exited && !tab.pty.is_running() {
+                tab.exited = true;
+            }
+            if !tab.exited {
+                running = true;
+            }
+        }
+        running
+    }
+
+    /// Quit, asking for a second press when shells are still running.
+    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.any_running() {
+            let now = Instant::now();
+            if let Some(at) = self.pending_exit {
+                if now.duration_since(at) <= Duration::from_secs(3) {
+                    event_loop.exit();
+                    return;
+                }
+            }
+            self.pending_exit = Some(now);
+            if let Some(window) = self.window.as_ref() {
+                window.set_title("Press the shortcut again to quit");
+            }
+            return;
+        }
+        event_loop.exit();
+    }
+
+    /// Start renaming the active tab, seeded with its current title.
+    fn open_rename(&mut self) {
+        if let Some(tab) = self.active_tab() {
+            self.rename = Some(tab.title.clone());
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        if let Some(text) = self.rename.take() {
+            let trimmed = text.trim().to_string();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if !trimmed.is_empty() {
+                    tab.title = trimmed;
+                    tab.manual_title = true;
+                }
+            }
+            self.window_title.clear();
+            self.sync_window_title();
+        }
+    }
+
+    /// Handle keys while the rename editor is open; returns true when consumed.
+    fn handle_rename_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.rename.is_none() {
+            return false;
+        }
+        if ev.state != ElementState::Pressed {
+            return true;
+        }
+        match &ev.logical_key {
+            Key::Named(NamedKey::Enter) => self.commit_rename(),
+            Key::Named(NamedKey::Escape) => {
+                self.rename = None;
+                self.window_title.clear();
+                self.sync_window_title();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(text) = self.rename.as_mut() {
+                    text.pop();
+                }
+            }
+            _ => {
+                if let Some(t) = ev.text.as_deref() {
+                    if let Some(text) = self.rename.as_mut() {
+                        for ch in t.chars() {
+                            if !ch.is_control() && text.chars().count() < 32 {
+                                text.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+        true
     }
 
     /// Open a new tab and focus it.
@@ -228,9 +386,14 @@ impl App {
         }
     }
 
-    /// Close a tab and pick a neighbour as the new focus.
-    fn close_tab(&mut self, index: usize) {
+    /// Close a tab, picking a neighbour as the new focus.
+    fn close_tab(&mut self, index: usize, event_loop: &ActiveEventLoop) {
         if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            // Last tab: behave like closing the window.
+            self.request_quit(event_loop);
             return;
         }
         self.tabs.remove(index);
@@ -399,8 +562,20 @@ impl App {
     fn redraw(&mut self) {
         let bounds = self.selection_bounds();
         let show_bar = self.tabs.len() > 1;
-        let bars: Vec<String> = self.tabs.iter().map(|t| t.title.clone()).collect();
         let active = self.active;
+        let bars: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == active {
+                    if let Some(edit) = &self.rename {
+                        return format!("{edit}_");
+                    }
+                }
+                t.title.clone()
+            })
+            .collect();
         let (Some(gpu), Some(config), Some(surface)) = (
             self.gpu.as_mut(),
             self.config.as_ref(),
@@ -561,7 +736,7 @@ impl ApplicationHandler<UserEvent> for App {
                     slot.term.feed(&bytes);
                     // Keep the tab label in sync with the title the shell set.
                     let reported = slot.term.title();
-                    if !reported.is_empty() {
+                    if !reported.is_empty() && !slot.manual_title {
                         slot.title = reported;
                     }
                     touched_active =
@@ -587,7 +762,7 @@ impl ApplicationHandler<UserEvent> for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.request_quit(event_loop),
             WindowEvent::Resized(size) => {
                 self.resize_surface(size.width, size.height);
                 self.sync_grid_size();
@@ -614,7 +789,32 @@ impl ApplicationHandler<UserEvent> for App {
                     match state {
                         ElementState::Pressed => {
                             let (x, y) = self.cursor_pos;
-                            if let Some(cell) = self.cell_at(x, y) {
+                            let on_bar = self.cell_at(x, y).filter(|(row, col)| {
+                                self.tabs.len() > 1
+                                    && *row == 0
+                                    && tab_bar_hit(
+                                        self.active_tab().map(|t| t.term.cols()).unwrap_or(0),
+                                        self.tabs.len(),
+                                        *col,
+                                        0,
+                                    )
+                                    .is_some()
+                            });
+                            if let Some((_, col)) = on_bar {
+                                let cols = self.active_tab().map(|t| t.term.cols()).unwrap_or(0);
+                                if let Some((index, close)) =
+                                    tab_bar_hit(cols, self.tabs.len(), col, 0)
+                                {
+                                    if close {
+                                        self.close_tab(index, event_loop);
+                                    } else {
+                                        self.active = index;
+                                        self.selection = None;
+                                        self.window_title.clear();
+                                        self.sync_window_title();
+                                    }
+                                }
+                            } else if let Some(cell) = self.cell_at(x, y) {
                                 self.selection = Some((cell, cell));
                                 self.dragging = true;
                             }
@@ -644,6 +844,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if self.handle_rename_key(&key_event) {
+                    return;
+                }
                 let pressed = key_event.state == ElementState::Pressed;
                 if pressed && self.handle_clipboard_key(&key_event) {
                     return;
@@ -652,13 +855,19 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(action) = tab_shortcut(&key_event.logical_key, self.mods) {
                         match action {
                             TabAction::New => self.new_tab(),
-                            TabAction::Close => self.close_tab(self.active),
+                            TabAction::Close => {
+                                self.close_tab(self.active, event_loop);
+                                if self.tabs.is_empty() {
+                                    return;
+                                }
+                            }
                             TabAction::Next => self.switch_tab(1),
                             TabAction::Prev => self.switch_tab(-1),
-                        }
-                        if self.tabs.is_empty() {
-                            event_loop.exit();
-                            return;
+                            TabAction::Quit => {
+                                self.request_quit(event_loop);
+                                return;
+                            }
+                            TabAction::Rename => self.open_rename(),
                         }
                         if let Some(window) = self.window.as_ref() {
                             window.request_redraw();
@@ -705,6 +914,8 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         selection: None,
         dragging: false,
         cursor_pos: (0.0, 0.0),
+        rename: None,
+        pending_exit: None,
     };
     event_loop
         .run_app(&mut app)
@@ -796,13 +1007,14 @@ mod tests {
             .iter()
             .map(|c| char::from_u32(c.ch).unwrap_or(' '))
             .collect();
-        assert!(text.starts_with(" 1 zsh  2 vim "));
-        // Active tab cells (the " 2 vim " block) use the highlight background.
-        let active_start = text.find("2 vim").unwrap();
-        assert_eq!(row[active_start].bg, 0x2d4f6b);
-        // Inactive tab cells use the muted background.
-        let idle_start = text.find("1 zsh").unwrap();
-        assert_eq!(row[idle_start].bg, 0x1b2230);
+        assert_eq!(text, " 1 zsh   x 2 vim   x");
+        // Active tab (slot 1) uses the highlight background, slot 0 the muted one.
+        assert_eq!(row[0].bg, 0x1b2230);
+        assert_eq!(row[10].bg, 0x2d4f6b);
+        assert_eq!(row[11].bg, 0x2d4f6b);
+        // Close marks live in the last column of each slot.
+        assert_eq!(row[9].ch, 'x' as u32);
+        assert_eq!(row[19].ch, 'x' as u32);
     }
 
     #[test]
@@ -810,11 +1022,36 @@ mod tests {
         let titles = vec!["one".to_string()];
         let wide = tab_bar_row(&titles, 0, 16);
         assert_eq!(wide.len(), 16);
-        assert_eq!(wide[15].ch, ' ' as u32);
+        assert_eq!(wide[15].ch, 'x' as u32);
+        assert_eq!(wide[14].ch, ' ' as u32);
 
         let many: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
         let narrow = tab_bar_row(&many, 0, 10);
         assert_eq!(narrow.len(), 10);
+    }
+
+    #[test]
+    fn tab_bar_layout_splits_the_row_evenly() {
+        let slots = tab_bar_layout(80, 2);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].start, 0);
+        assert_eq!(slots[0].width, 40);
+        assert_eq!(slots[0].close, 39);
+        assert_eq!(slots[1].start, 40);
+        assert_eq!(slots[1].close, 79);
+        assert!(tab_bar_layout(80, 0).is_empty());
+    }
+
+    #[test]
+    fn tab_bar_hit_tells_tabs_from_closes() {
+        // Two tabs on 20 columns: slots 0..10 and 10..20.
+        assert_eq!(tab_bar_hit(20, 2, 3, 0), Some((0, false)));
+        assert_eq!(tab_bar_hit(20, 2, 9, 0), Some((0, true)));
+        assert_eq!(tab_bar_hit(20, 2, 12, 0), Some((1, false)));
+        assert_eq!(tab_bar_hit(20, 2, 19, 0), Some((1, true)));
+        // Any other row is not the bar.
+        assert_eq!(tab_bar_hit(20, 2, 3, 1), None);
+        assert_eq!(tab_bar_hit(20, 0, 3, 0), None);
     }
 
     #[test]
