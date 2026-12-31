@@ -11,6 +11,71 @@ use cosmic_text::{
 
 use crate::Cell;
 
+/// Ordered monospace families per platform, mirroring the rust build defaults.
+pub fn platform_families() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["Cascadia Mono", "Cascadia Code", "Consolas", "Courier New"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["Menlo", "Monaco", "SF Mono", "Courier New"]
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        &[
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Ubuntu Mono",
+            "FreeMono",
+            "Courier New",
+        ]
+    }
+}
+
+/// Register fonts shipped outside the system font directories.
+fn load_extra_fonts(font_system: &mut FontSystem) {
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts",
+            "/Applications/Xcode.app/Contents/SharedFrameworks/DVTKit.framework/Resources/Fonts",
+        ] {
+            let p = std::path::Path::new(path);
+            if p.is_dir() {
+                font_system.db_mut().load_fonts_dir(p);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = font_system;
+}
+
+/// Pick the first available family: the requested one, then the platform list.
+/// `None` means "let the shaper pick any monospace face".
+pub fn resolve_family(font_system: &FontSystem, requested: &str) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        names.push(trimmed);
+    }
+    names.extend_from_slice(platform_families());
+    for name in names {
+        if name.eq_ignore_ascii_case("monospace") {
+            return None;
+        }
+        let found = font_system.db().faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
+        });
+        if found {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 /// Background / foreground as RGB triples.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -30,7 +95,7 @@ impl Default for Theme {
 pub struct GridRenderer {
     font_system: FontSystem,
     swash: SwashCache,
-    family: String,
+    family: Option<String>,
     font_size_px: f32,
     cell_w: f32,
     cell_h: f32,
@@ -54,6 +119,8 @@ impl GridRenderer {
     /// `scale` is the device pixel ratio (2.0 on Retina displays).
     pub fn new(family: &str, font_size: f32, scale: f32) -> GridRenderer {
         let mut font_system = FontSystem::new();
+        load_extra_fonts(&mut font_system);
+        let resolved = resolve_family(&font_system, family);
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -62,7 +129,10 @@ impl GridRenderer {
         let font_size_px = (font_size * scale).max(1.0);
         let cell_h = (font_size * 1.25 * scale).max(1.0);
 
-        let attrs = Attrs::new().family(Family::Name(family));
+        let attrs = match resolved.as_deref() {
+            Some(name) => Attrs::new().family(Family::Name(name)),
+            None => Attrs::new().family(Family::Monospace),
+        };
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(font_size_px, cell_h));
         buffer.set_wrap(Wrap::None);
         buffer.set_size(None, None);
@@ -84,12 +154,17 @@ impl GridRenderer {
         GridRenderer {
             font_system,
             swash: SwashCache::new(),
-            family: family.to_string(),
+            family: resolved,
             font_size_px,
             cell_w,
             cell_h,
             ascent: font_size_px * 0.8,
         }
+    }
+
+    /// The family actually used for shaping (None means generic monospace).
+    pub fn resolved_family(&self) -> Option<&str> {
+        self.family.as_deref()
     }
 
     pub fn cell_size(&self) -> (f32, f32) {
@@ -102,7 +177,10 @@ impl GridRenderer {
     }
 
     fn shape(&mut self, text: &str) -> Vec<LayoutGlyph> {
-        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let attrs = match self.family.as_deref() {
+            Some(name) => Attrs::new().family(Family::Name(name)),
+            None => Attrs::new().family(Family::Monospace),
+        };
         let metrics = Metrics::new(self.font_size_px, self.cell_h);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
@@ -296,6 +374,42 @@ mod tests {
         rgba.chunks_exact(4)
             .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2])
             .count()
+    }
+
+    #[test]
+    fn platform_list_is_ordered_and_non_empty() {
+        let fams = platform_families();
+        assert!(!fams.is_empty());
+        assert!(fams.iter().all(|f| !f.is_empty()));
+    }
+
+    #[test]
+    fn unknown_family_falls_back_to_the_platform_default() {
+        let mut fs = FontSystem::new();
+        load_extra_fonts(&mut fs);
+        // A nonsense request resolves to something from the platform list.
+        let picked = resolve_family(&fs, "No Such Font 12345");
+        let expected = platform_families()
+            .iter()
+            .any(|f| Some(*f) == picked.as_deref());
+        assert!(expected);
+    }
+
+    #[test]
+    fn known_family_is_honoured() {
+        let mut fs = FontSystem::new();
+        load_extra_fonts(&mut fs);
+        let first = platform_families()[0];
+        let picked = resolve_family(&fs, first);
+        assert_eq!(picked.as_deref(), Some(first));
+    }
+
+    #[test]
+    fn renderer_reports_its_resolved_family() {
+        let grid = GridRenderer::new("", 14.0, 1.0);
+        let fam = grid.resolved_family();
+        let expected = resolve_family(&FontSystem::new(), "");
+        assert!(fam.is_none() || fam == expected.as_deref());
     }
 
     #[test]

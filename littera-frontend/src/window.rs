@@ -319,7 +319,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(mut gpu) = GpuRenderer::from_device(
             device,
             queue,
-            "DejaVu Sans Mono",
+            "",
             14.0,
             window.scale_factor() as f32,
             format,

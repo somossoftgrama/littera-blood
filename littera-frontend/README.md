@@ -47,3 +47,11 @@ renderer (`src/render.rs`, cosmic-text shaping plus swash rasterization).
 
 `src/gpu.rs` currently renders to an offscreen texture; wiring the same
 pipeline to a `wgpu::Surface` is the next step for a live window.
+
+## Fonts
+
+The renderer resolves the monospace family per platform, like the rust build:
+Cascadia Mono / Cascadia Code / Consolas on Windows, Menlo / Monaco / SF Mono
+on macOS (SF Mono is loaded from the Terminal.app bundle when present), and
+DejaVu Sans Mono / Liberation Mono / Ubuntu Mono on Linux. An empty family name
+means "pick the platform default".
