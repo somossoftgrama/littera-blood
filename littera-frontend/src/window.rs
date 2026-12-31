@@ -2209,6 +2209,9 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         };
+        if let Some(icon) = crate::icon::window_icon() {
+            window.set_window_icon(Some(icon));
+        }
         let window = Arc::new(window);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());

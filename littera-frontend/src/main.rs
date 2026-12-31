@@ -10,6 +10,27 @@ use littera_frontend::{window, Runtime, Terminal};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|a| a.as_str()) == Some("--icon") {
+        let size: usize = args
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256)
+            .clamp(16, 1024);
+        let path = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| "/tmp/littera-icon.png".to_string());
+        let rgba = littera_frontend::icon::draw(size);
+        littera_frontend::render::write_png(
+            std::path::Path::new(&path),
+            size as u32,
+            size as u32,
+            &rgba,
+        )
+        .expect("write icon png");
+        println!("wrote {path} ({size}x{size})");
+        return;
+    }
     if args.first().map(|a| a.as_str()) == Some("--print-config") {
         let (cfg, warnings) = littera_frontend::config::load_default();
         let path = littera_frontend::config::default_path();

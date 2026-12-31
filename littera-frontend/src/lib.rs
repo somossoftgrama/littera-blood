@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod gpu;
+pub mod icon;
 pub mod pty;
 pub mod render;
 pub mod window;

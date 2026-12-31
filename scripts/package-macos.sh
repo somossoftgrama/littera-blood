@@ -29,6 +29,20 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN" "$APP_DIR/Contents/MacOS/littera"
 chmod +x "$APP_DIR/Contents/MacOS/littera"
 
+echo "==> Drawing and converting the app icon"
+ICON_PNG="$STAGE/icon.png"
+"$BIN" --icon 1024 "$ICON_PNG"
+if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
+  ICONSET="$STAGE/LitteraBlood.iconset"
+  mkdir -p "$ICONSET"
+  for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/LitteraBlood.icns"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,6 +54,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>Littera Blood</string>
   <key>CFBundleExecutable</key>
   <string>littera</string>
+  <key>CFBundleIconFile</key>
+  <string>LitteraBlood</string>
   <key>CFBundleIdentifier</key>
   <string>com.softgrama.littera.blood</string>
   <key>CFBundleInfoDictionaryVersion</key>
