@@ -10,6 +10,14 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use crate::render::{color_f32, GridRenderer, Theme};
+
+/// Shape drawn for the cursor cell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CursorStyle {
+    Block,
+    Bar,
+    Underline,
+}
 use crate::Cell;
 
 const ATLAS_SIZE: u32 = 1024;
@@ -98,6 +106,9 @@ pub struct GpuRenderer {
     selection: Option<(usize, usize, usize, usize)>,
     /// The surface is an sRGB format, so vertex colors go in linear light.
     srgb: bool,
+    /// Margin between the window edge and the first cell, in physical pixels.
+    padding: (f32, f32),
+    cursor_style: CursorStyle,
 }
 
 impl GpuRenderer {
@@ -252,6 +263,8 @@ impl GpuRenderer {
                 format,
                 wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
             ),
+            padding: (0.0, 0.0),
+            cursor_style: CursorStyle::Block,
         })
     }
 
@@ -282,6 +295,16 @@ impl GpuRenderer {
     /// Show the block cursor at this (row, col), or hide it with None.
     pub fn set_cursor(&mut self, cursor: Option<(usize, usize)>) {
         self.cursor = cursor;
+    }
+
+    /// Margin around the grid, in physical pixels.
+    pub fn set_padding(&mut self, x: f32, y: f32) {
+        self.padding = (x.max(0.0), y.max(0.0));
+    }
+
+    /// Shape of the cursor.
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
     }
 
     /// Highlight a selection: (start_row, start_col, end_row, end_col).
@@ -395,11 +418,12 @@ impl GpuRenderer {
         let mut verts: Vec<Vertex> = Vec::with_capacity(cells.len() * 6);
         let white_uv = [0.5 / ATLAS_SIZE as f32, 0.5 / ATLAS_SIZE as f32];
 
+        let (pad_x, pad_y) = self.padding;
         for row in 0..rows {
             for col in 0..cols {
                 let cell = cells[row * cols + col];
-                let x = col as f32 * cell_w;
-                let y = row as f32 * cell_h;
+                let x = pad_x + col as f32 * cell_w;
+                let y = pad_y + row as f32 * cell_h;
 
                 let selected = match self.selection {
                     Some((sr, sc, er, ec)) => {
@@ -429,9 +453,14 @@ impl GpuRenderer {
                     );
                 }
                 if is_cursor {
+                    let rect = match self.cursor_style {
+                        CursorStyle::Block => (x, y, cell_w, cell_h),
+                        CursorStyle::Bar => (x, y, (cell_w * 0.2).max(2.0), cell_h),
+                        CursorStyle::Underline => (x, y + cell_h - 2.0, cell_w, 2.0),
+                    };
                     push_quad(
                         &mut verts,
-                        (x, y, cell_w, cell_h),
+                        rect,
                         [white_uv[0], white_uv[1], white_uv[0], white_uv[1]],
                         cursor_color,
                         2.0,
@@ -471,16 +500,10 @@ impl GpuRenderer {
                 let gy = baseline - entry.top;
                 let color = if entry.is_color {
                     [1.0, 1.0, 1.0, 1.0]
-                } else if is_cursor {
+                } else if is_cursor && self.cursor_style == CursorStyle::Block {
                     bg
                 } else if eff_fg != 0 {
-                    let c = unpack_rgb(eff_fg);
-                    [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        1.0,
-                    ]
+                    color_f32(unpack_rgb(eff_fg), srgb)
                 } else if inverse {
                     // Inverse with default fg: paint with the theme background.
                     [bg[0], bg[1], bg[2], 1.0]
@@ -775,6 +798,73 @@ mod tests {
                     || (px[2] as i32 - bg[2] as i32).abs() > 8
             })
             .count()
+    }
+
+    #[test]
+    fn padding_leaves_a_margin_around_the_grid() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"XXXX");
+        let cells = term.snapshot();
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            return;
+        };
+        let theme = Theme::default();
+        gpu.set_padding(12.0, 12.0);
+        let (w, h, rgba) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        // Nothing painted in the 12px margin on the left or the top.
+        let margin_is_bg = |x0: u32, x1: u32, y0: u32, y1: u32| {
+            (y0..y1).all(|y| {
+                (x0..x1).all(|x| {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] == theme.bg[0]
+                        && rgba[i + 1] == theme.bg[1]
+                        && rgba[i + 2] == theme.bg[2]
+                })
+            })
+        };
+        assert!(margin_is_bg(0, 12, 0, h), "left margin should be empty");
+        assert!(margin_is_bg(0, w, 0, 12), "top margin should be empty");
+        // The text is painted past the padding.
+        let ink_in_grid = (0..h)
+            .flat_map(|y| (12..w).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] as i32 != theme.bg[0] as i32
+            })
+            .count();
+        assert!(ink_in_grid > 20, "expected glyphs inside the padded grid");
+    }
+
+    #[test]
+    fn cursor_styles_draw_different_ink() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b" ");
+        let cells = term.snapshot();
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            return;
+        };
+        let theme = Theme::default();
+        gpu.set_cursor(Some((0, 0)));
+        gpu.set_cursor_style(CursorStyle::Block);
+        let (.., block) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        gpu.set_cursor_style(CursorStyle::Bar);
+        let (.., bar) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        gpu.set_cursor_style(CursorStyle::Underline);
+        let (.., underline) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        let a = ink_count(&block, theme.bg);
+        let b = ink_count(&bar, theme.bg);
+        let c = ink_count(&underline, theme.bg);
+        assert!(
+            a > b,
+            "block cursor should cover more than a bar ({a} vs {b})"
+        );
+        assert!(
+            a > c,
+            "block cursor should cover more than an underline ({a} vs {c})"
+        );
+        assert!(b > 0 && c > 0);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 use crate::config::{self, Config};
-use crate::gpu::GpuRenderer;
+use crate::gpu::{CursorStyle, GpuRenderer};
 use crate::pty::Pty;
 use crate::render::Theme;
 use crate::{Cell, Runtime, Terminal};
@@ -90,6 +90,15 @@ pub fn encode_mouse(code: u8, col: usize, row: usize, release: bool, sgr: bool) 
             (32 + c) as u8,
             (32 + r) as u8,
         ]
+    }
+}
+
+/// Map the config's cursor style name onto the renderer enum.
+pub fn cursor_style_from(name: &str) -> CursorStyle {
+    match name.to_ascii_lowercase().as_str() {
+        "bar" => CursorStyle::Bar,
+        "underline" => CursorStyle::Underline,
+        _ => CursorStyle::Block,
     }
 }
 
@@ -248,6 +257,9 @@ struct App {
     pending_exit: Option<Instant>,
     /// Button held during a reported drag (xterm button code).
     held_button: Option<u8>,
+    /// Cursor blink phase and the deadline of the next toggle.
+    blink_on: bool,
+    blink_next: Option<Instant>,
 }
 
 impl App {
@@ -259,14 +271,31 @@ impl App {
         self.tabs.get_mut(self.active)
     }
 
-    /// Rows available to terminals: one less when the tab bar is showing.
-    fn grid_rows_for(&self, height: u32, cell_h: f32) -> usize {
-        let total = ((height as f32 / cell_h).floor() as usize).max(2);
+    /// True when the tab bar is on screen (one extra row above the grid).
+    fn bar_rows(&self) -> usize {
         if self.tabs.len() > 1 {
-            total.saturating_sub(1).max(1)
+            1
         } else {
-            total
+            0
         }
+    }
+
+    /// Columns and terminal rows that fit in a surface of this size, taking
+    /// the padding margin and the tab bar into account.
+    fn grid_dims(&self, width: u32, height: u32, cell_w: f32, cell_h: f32) -> (usize, usize) {
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        let pad_x = self.settings.window.padding_x * scale;
+        let pad_y = self.settings.window.padding_y * scale;
+        let usable_w = (width as f32 - 2.0 * pad_x).max(cell_w);
+        let usable_h = (height as f32 - 2.0 * pad_y).max(cell_h);
+        let cols = ((usable_w / cell_w).floor() as usize).max(8);
+        let total_rows = ((usable_h / cell_h).floor() as usize).max(2);
+        let rows = total_rows.saturating_sub(self.bar_rows()).max(1);
+        (cols, rows)
     }
 
     /// Spawn a shell in a new tab with its own Blood terminal and PTY bridge.
@@ -403,8 +432,7 @@ impl App {
             return;
         };
         let (cell_w, cell_h) = gpu.cell_size();
-        let cols = ((config.width as f32 / cell_w).floor() as usize).max(8);
-        let rows = self.grid_rows_for(config.height, cell_h);
+        let (cols, rows) = self.grid_dims(config.width, config.height, cell_w, cell_h);
         if let Some(tab) = self.spawn_tab(cols, rows) {
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
@@ -465,8 +493,7 @@ impl App {
             return;
         };
         let (cell_w, cell_h) = gpu.cell_size();
-        let cols = ((config.width as f32 / cell_w).floor() as usize).max(8);
-        let rows = self.grid_rows_for(config.height, cell_h);
+        let (cols, rows) = self.grid_dims(config.width, config.height, cell_w, cell_h);
         for tab in self.tabs.iter_mut() {
             if cols != tab.term.cols() || rows != tab.term.rows() {
                 tab.term.resize(rows, cols);
@@ -675,7 +702,8 @@ impl App {
                 (r0.saturating_sub(shift), c0, r1.saturating_sub(shift), c1)
             }),
         );
-        gpu.set_cursor(if cvis && scroll_view == 0 {
+        let blink_visible = !self.settings.cursor.blink || self.blink_on;
+        gpu.set_cursor(if cvis && scroll_view == 0 && blink_visible {
             Some((crow + shift, ccol))
         } else {
             None
@@ -772,8 +800,21 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         let (cell_w, cell_h) = gpu.cell_size();
-        let cols = ((size.width as f32 / cell_w).floor() as usize).max(8);
-        let rows = ((size.height as f32 / cell_h).floor() as usize).max(2);
+        let scale = window.scale_factor() as f32;
+        let mut gpu = gpu;
+        gpu.set_padding(
+            self.settings.window.padding_x * scale,
+            self.settings.window.padding_y * scale,
+        );
+        gpu.set_cursor_style(cursor_style_from(&self.settings.cursor.style));
+        let cols = ((size.width as f32 - 2.0 * self.settings.window.padding_x * scale).max(cell_w)
+            / cell_w)
+            .floor() as usize;
+        let cols = cols.max(8);
+        let rows = ((size.height as f32 - 2.0 * self.settings.window.padding_y * scale).max(cell_h)
+            / cell_h)
+            .floor() as usize;
+        let rows = rows.max(2);
 
         self.window = Some(window.clone());
         self.surface = Some(surface);
@@ -815,6 +856,26 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.settings.cursor.blink || self.tabs.is_empty() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        let next = self.blink_next.unwrap_or(now + Duration::from_millis(500));
+        if now >= next {
+            self.blink_on = !self.blink_on;
+            let deadline = now + Duration::from_millis(500);
+            self.blink_next = Some(deadline);
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
         }
     }
 
@@ -978,6 +1039,9 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(tab) = self.active_tab() {
                         tab.pty.write(&bytes);
                     }
+                    // Keep the cursor solid right after typing.
+                    self.blink_on = true;
+                    self.blink_next = None;
                 }
             }
             _ => {}
@@ -1026,6 +1090,8 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         rename: None,
         pending_exit: None,
         held_button: None,
+        blink_on: true,
+        blink_next: None,
     };
     event_loop
         .run_app(&mut app)

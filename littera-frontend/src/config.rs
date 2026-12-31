@@ -59,6 +59,41 @@ impl Default for ThemeConfig {
     }
 }
 
+/// Window chrome, mirroring `littera-config`'s `[window]` table.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub padding_x: f32,
+    pub padding_y: f32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> WindowConfig {
+        WindowConfig {
+            padding_x: 8.0,
+            padding_y: 8.0,
+        }
+    }
+}
+
+/// Cursor look, mirroring `littera-config`'s `[cursor]` table.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CursorConfig {
+    /// block | bar | underline
+    pub style: String,
+    pub blink: bool,
+}
+
+impl Default for CursorConfig {
+    fn default() -> CursorConfig {
+        CursorConfig {
+            style: "block".into(),
+            blink: false,
+        }
+    }
+}
+
 /// Runtime knobs that map onto frontend and core behaviour.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -66,6 +101,8 @@ pub struct Config {
     pub font: FontConfig,
     #[serde(rename = "colors")]
     pub theme: ThemeConfig,
+    pub window: WindowConfig,
+    pub cursor: CursorConfig,
     /// Lines kept in the scrollback.
     pub scrollback: usize,
     /// Shell command; None means `$SHELL` or `/bin/sh`.
@@ -97,6 +134,8 @@ impl Default for Config {
         Config {
             font: FontConfig::default(),
             theme: ThemeConfig::default(),
+            window: WindowConfig::default(),
+            cursor: CursorConfig::default(),
             scrollback: 10_000,
             shell: None,
             confirm_exit: true,
@@ -169,6 +208,23 @@ pub fn parse(text: &str) -> Result<Config, String> {
     if !matches!(cfg.osc52.as_str(), "only_copy" | "disabled" | "copy_paste") {
         cfg.osc52 = "only_copy".into();
     }
+    if !cfg.window.padding_x.is_finite()
+        || cfg.window.padding_x < 0.0
+        || cfg.window.padding_x > 64.0
+    {
+        cfg.window.padding_x = 8.0;
+    }
+    if !cfg.window.padding_y.is_finite()
+        || cfg.window.padding_y < 0.0
+        || cfg.window.padding_y > 64.0
+    {
+        cfg.window.padding_y = 8.0;
+    }
+    let style = cfg.cursor.style.to_ascii_lowercase();
+    cfg.cursor.style = match style.as_str() {
+        "block" | "bar" | "underline" => style,
+        _ => "block".into(),
+    };
     Ok(cfg)
 }
 
@@ -272,6 +328,27 @@ mod tests {
         assert_eq!(cfg.font.line_height, 1.25);
         assert_eq!(cfg.theme.background, "#141416");
         assert_eq!(cfg.scrollback, 10_000);
+    }
+
+    #[test]
+    fn window_and_cursor_tables_are_parsed() {
+        let text = "[window]\npadding_x = 12.0\npadding_y = 4.0\n\n[cursor]\nstyle = \"Bar\"\nblink = true\n";
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.window.padding_x, 12.0);
+        assert_eq!(cfg.window.padding_y, 4.0);
+        assert_eq!(cfg.cursor.style, "bar");
+        assert!(cfg.cursor.blink);
+    }
+
+    #[test]
+    fn bad_padding_and_cursor_style_fall_back_to_defaults() {
+        let text =
+            "[window]\npadding_x = -5.0\npadding_y = 500.0\n\n[cursor]\nstyle = \"spiral\"\n";
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.window.padding_x, 8.0);
+        assert_eq!(cfg.window.padding_y, 8.0);
+        assert_eq!(cfg.cursor.style, "block");
+        assert!(!cfg.cursor.blink);
     }
 
     #[test]
