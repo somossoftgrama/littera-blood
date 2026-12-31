@@ -4,6 +4,8 @@
 //! creates a terminal through the FFI, feeds PTY bytes into it and reads a
 //! flat snapshot of the visible cells to render.
 
+pub mod render;
+
 const CELL_BYTES: usize = 16;
 
 extern "C" {
@@ -110,9 +112,9 @@ impl Terminal {
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
-        let written = unsafe {
-            littera_vt_snapshot(self.handle, buf.as_mut_ptr(), buf.len() as u64)
-        } as usize;
+        let written =
+            unsafe { littera_vt_snapshot(self.handle, buf.as_mut_ptr(), buf.len() as u64) }
+                as usize;
         assert_no_trap("littera_vt_snapshot");
         assert_eq!(written, self.rows * self.cols, "short snapshot from blood");
         (0..written)

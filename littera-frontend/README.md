@@ -1,0 +1,40 @@
+# littera-frontend
+
+Thin Rust frontend over the Blood terminal core ([`../littera-vt`](../littera-vt)).
+
+## Division of labour
+
+- **Blood** (`littera-vt`): parser, cell grid, terminal state. Compiled to a
+  static library and linked in through `build.rs`.
+- **Rust** (this crate): the embedding layer. It creates the terminal handle,
+  feeds bytes into it, pulls a flat snapshot of the visible cells and draws
+  them.
+
+## ABI
+
+| Symbol | Signature | Notes |
+| --- | --- | --- |
+| `littera_vt_new` | `(rows: u64, cols: u64) -> u64` | Returns a handle, `0` on failure |
+| `littera_vt_feed` | `(handle: u64, bytes: *const u8, bytes_len: u64, len: u64) -> ()` | `[u8]` arrives as `(ptr, size_t)`; `len` follows it |
+| `littera_vt_snapshot` | `(handle: u64, out: *mut u8, out_len: u64) -> u64` | Writes 16-byte cells, returns the cell count |
+| `littera_vt_free` | `(handle: u64)` | Releases the terminal |
+
+Cell layout (little endian, 16 bytes): `ch: u32 | fg: u32 | bg: u32 | flags: u16 | pad: u16`.
+
+A foreign thread must register with the Blood runtime before the first call:
+`blood_thread_enter()`, and `blood_thread_leave()` before it exits (see
+`Runtime` in `src/lib.rs`).
+
+## Build and run
+
+```bash
+# Build the Blood core first (from ../littera-vt)
+blood build littera_vt.littera_vt_new --emit staticlib -o liblittera_vt.a
+
+# Then the frontend
+cargo test
+cargo run -- /tmp/littera-blood.png
+```
+
+`cargo run` renders the grid snapshot to a PNG using the reference CPU
+renderer (`src/render.rs`: cosmic-text shaping, swash rasterization).

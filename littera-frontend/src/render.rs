@@ -1,0 +1,290 @@
+//! CPU text renderer for the blood grid.
+//!
+//! Shapes glyphs with cosmic-text, rasterizes them with swash, and composites
+//! them into an RGBA buffer. This is the reference path used by tests and the
+//! PNG snapshot; the GPU pipeline draws the same quads.
+
+use cosmic_text::{
+    Attrs, Buffer, CacheKey, Family, FontSystem, LayoutGlyph, Metrics, Shaping, SwashCache,
+    SwashContent, Wrap,
+};
+
+use crate::Cell;
+
+/// Background / foreground as RGB triples.
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme {
+            bg: [0x0e, 0x11, 0x16],
+            fg: [0xe6, 0xe6, 0xe6],
+        }
+    }
+}
+
+pub struct GridRenderer {
+    font_system: FontSystem,
+    swash: SwashCache,
+    family: String,
+    font_size_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    ascent: f32,
+}
+
+impl GridRenderer {
+    /// `scale` is the device pixel ratio (2.0 on Retina displays).
+    pub fn new(family: &str, font_size: f32, scale: f32) -> GridRenderer {
+        let mut font_system = FontSystem::new();
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let font_size_px = (font_size * scale).max(1.0);
+        let cell_h = (font_size * 1.25 * scale).max(1.0);
+
+        let attrs = Attrs::new().family(Family::Name(family));
+        let mut buffer = Buffer::new(&mut font_system, Metrics::new(font_size_px, cell_h));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+        buffer.set_text("0123456789", &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut font_system, false);
+
+        let mut advance = 0.0f32;
+        if let Some(run) = buffer.layout_runs().next() {
+            for glyph in run.glyphs.iter() {
+                advance += glyph.w;
+            }
+        }
+        let cell_w = if advance > 0.0 {
+            advance / 10.0
+        } else {
+            font_size_px * 0.6
+        };
+
+        GridRenderer {
+            font_system,
+            swash: SwashCache::new(),
+            family: family.to_string(),
+            font_size_px,
+            cell_w,
+            cell_h,
+            ascent: font_size_px * 0.8,
+        }
+    }
+
+    pub fn cell_size(&self) -> (f32, f32) {
+        (self.cell_w, self.cell_h)
+    }
+
+    fn shape(&mut self, text: &str) -> Vec<LayoutGlyph> {
+        let attrs = Attrs::new().family(Family::Name(&self.family));
+        let metrics = Metrics::new(self.font_size_px, self.cell_h);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        let mut glyphs = Vec::new();
+        if let Some(run) = buffer.layout_runs().next() {
+            glyphs.extend(run.glyphs.iter().cloned());
+        }
+        glyphs
+    }
+
+    /// Render `cells` (row-major, `cols` per row) into a tightly packed RGBA
+    /// buffer. Returns `(width_px, height_px, rgba)`.
+    pub fn render(
+        &mut self,
+        cells: &[Cell],
+        cols: usize,
+        rows: usize,
+        theme: Theme,
+    ) -> (u32, u32, Vec<u8>) {
+        let width = (self.cell_w * cols as f32).ceil().max(1.0) as u32;
+        let height = (self.cell_h * rows as f32).ceil().max(1.0) as u32;
+        let mut img = vec![0u8; (width as usize) * (height as usize) * 4];
+        for px in img.chunks_exact_mut(4) {
+            px[0] = theme.bg[0];
+            px[1] = theme.bg[1];
+            px[2] = theme.bg[2];
+            px[3] = 0xff;
+        }
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = cells[row * cols + col];
+                let Some(ch) = char::from_u32(cell.ch) else {
+                    continue;
+                };
+                if ch == ' ' || ch == '\0' {
+                    continue;
+                }
+                let glyphs = self.shape(&ch.to_string());
+                let pen_x = col as f32 * self.cell_w;
+                let baseline = row as f32 * self.cell_h + self.ascent;
+
+                for glyph in &glyphs {
+                    let pos = (pen_x + glyph.x, baseline + glyph.y);
+                    let (key, gx, gy) = CacheKey::new(
+                        glyph.font_id,
+                        glyph.glyph_id,
+                        glyph.font_size,
+                        pos,
+                        glyph.font_weight,
+                        glyph.cache_key_flags,
+                    );
+                    let Some(image) = self.swash.get_image(&mut self.font_system, key) else {
+                        continue;
+                    };
+                    let (w, h) = (image.placement.width as i32, image.placement.height as i32);
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let x0 = gx + image.placement.left;
+                    let y0 = gy - image.placement.top;
+                    match image.content {
+                        SwashContent::Mask => {
+                            for gy_i in 0..h {
+                                let py = y0 + gy_i;
+                                if py < 0 || py >= height as i32 {
+                                    continue;
+                                }
+                                for gx_i in 0..w {
+                                    let px_i = x0 + gx_i;
+                                    if px_i < 0 || px_i >= width as i32 {
+                                        continue;
+                                    }
+                                    let idx = (gy_i * w + gx_i) as usize;
+                                    let a = image.data[idx] as u32;
+                                    if a == 0 {
+                                        continue;
+                                    }
+                                    let dst =
+                                        ((py as usize) * (width as usize) + px_i as usize) * 4;
+                                    for c in 0..3 {
+                                        let under = img[dst + c] as u32;
+                                        let over = theme.fg[c] as u32;
+                                        img[dst + c] = ((over * a + under * (255 - a)) / 255) as u8;
+                                    }
+                                }
+                            }
+                        }
+                        SwashContent::Color => {
+                            for gy_i in 0..h {
+                                let py = y0 + gy_i;
+                                if py < 0 || py >= height as i32 {
+                                    continue;
+                                }
+                                for gx_i in 0..w {
+                                    let px_i = x0 + gx_i;
+                                    if px_i < 0 || px_i >= width as i32 {
+                                        continue;
+                                    }
+                                    let src = ((gy_i * w + gx_i) * 4) as usize;
+                                    let dst =
+                                        ((py as usize) * (width as usize) + px_i as usize) * 4;
+                                    img[dst..dst + 4].copy_from_slice(&image.data[src..src + 4]);
+                                }
+                            }
+                        }
+                        SwashContent::SubpixelMask => {}
+                    }
+                }
+            }
+        }
+
+        (width, height, img)
+    }
+}
+
+/// Write an RGBA buffer to a PNG file.
+pub fn write_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ink_count(rgba: &[u8], bg: [u8; 3]) -> usize {
+        rgba.chunks_exact(4)
+            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2])
+            .count()
+    }
+
+    #[test]
+    fn renders_glyphs_onto_the_background() {
+        let mut grid = GridRenderer::new("DejaVu Sans Mono", 14.0, 1.0);
+        let mut cells = vec![
+            Cell {
+                ch: 32,
+                fg: 0,
+                bg: 0,
+                flags: 0
+            };
+            4 * 8
+        ];
+        cells[0].ch = 'M' as u32;
+        cells[1].ch = 'i' as u32;
+
+        let theme = Theme::default();
+        let (w, h, rgba) = grid.render(&cells, 8, 4, theme);
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(ink_count(&rgba, theme.bg) > 20, "expected glyph pixels");
+    }
+
+    #[test]
+    fn blank_cells_stay_background() {
+        let mut grid = GridRenderer::new("DejaVu Sans Mono", 14.0, 1.0);
+        let cells = vec![
+            Cell {
+                ch: 32,
+                fg: 0,
+                bg: 0,
+                flags: 0
+            };
+            4 * 8
+        ];
+        let theme = Theme::default();
+        let (_w, _h, rgba) = grid.render(&cells, 8, 4, theme);
+        assert_eq!(ink_count(&rgba, theme.bg), 0);
+    }
+
+    #[test]
+    fn cell_box_is_monospaced_and_scaled() {
+        let one = GridRenderer::new("DejaVu Sans Mono", 14.0, 1.0).cell_size();
+        let two = GridRenderer::new("DejaVu Sans Mono", 14.0, 2.0).cell_size();
+        assert!(one.0 > 0.0 && one.1 > 0.0);
+        assert!(
+            (two.0 - one.0 * 2.0).abs() < 0.01,
+            "cell width scales with dpr"
+        );
+        assert!(
+            (two.1 - one.1 * 2.0).abs() < 0.01,
+            "cell height scales with dpr"
+        );
+    }
+}

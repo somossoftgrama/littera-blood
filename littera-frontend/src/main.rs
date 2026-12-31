@@ -1,5 +1,9 @@
 //! Demo entry point for the Rust frontend over the Blood terminal core.
+//!
+//! Feeds text into the Blood terminal, pulls the cell snapshot and renders it
+//! to a PNG with the reference CPU renderer.
 
+use littera_frontend::render::{write_png, GridRenderer, Theme};
 use littera_frontend::{Runtime, Terminal};
 
 fn main() {
@@ -9,7 +13,21 @@ fn main() {
 
     term.feed(b"littera on blood\r\n");
     term.feed(b"$ echo functional\r\n");
-    term.feed(b"functional");
+    term.feed(b"functional\r\n");
+    term.feed(b"$ uname -a\r\n");
+    term.feed(b"Linux vm 7.0.0-1013-oracle aarch64 GNU/Linux");
+
+    let cells = term.snapshot();
+
+    let mut grid = GridRenderer::new("DejaVu Sans Mono", 14.0, 2.0);
+    let (w, h, rgba) = grid.render(&cells, term.cols(), term.rows(), Theme::default());
+
+    let out = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "/tmp/littera-blood.png".to_string());
+    let path = std::path::Path::new(&out);
+    write_png(path, w, h, &rgba).expect("write png");
+    println!("wrote {out} ({w}x{h})");
 
     for line in term.render() {
         if !line.is_empty() {
