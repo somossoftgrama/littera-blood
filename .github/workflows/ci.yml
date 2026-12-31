@@ -84,7 +84,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-
 
       - name: Build core
-        run: ./scripts/build-core.sh linux-x64
+        run: bash scripts/build-core.sh linux-x64
 
       - name: Format check
         run: |

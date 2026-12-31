@@ -11,7 +11,7 @@ case "$TRIPLE" in
   *) echo "unsupported triple: $TRIPLE" >&2; exit 1 ;;
 esac
 
-"$ROOT/scripts/build-core.sh" "$CORE"
+bash "$ROOT/scripts/build-core.sh" "$CORE"
 
 if [[ -n "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}" ]]; then
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER

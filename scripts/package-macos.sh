@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-"$ROOT/scripts/build-core.sh" macos-arm64
+bash "$ROOT/scripts/build-core.sh" macos-arm64
 
 VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$ROOT/littera-frontend/Cargo.toml" | head -n 1)"
 VERSION="${VERSION:-0.1.0}"
