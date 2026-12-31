@@ -1,0 +1,77 @@
+namespace littera_vt
+
+test "text range extracts a partial line" {
+    let handle = littera_vt_new(3, 12)
+    let msg = b"hello world"
+    littera_vt_feed(handle, msg, 11)
+    let out = Vec.filled<u8>(64, 0)
+    // Select "hello w" (cols 0..6 of row 0).
+    let n = littera_vt_text(handle, 0, 0, 0, 6, mut out.view_of_mut())
+    assert n == 7
+    assert out[0] == 104 // 'h'
+    assert out[6] == 119 // 'w'
+    littera_vt_free(handle)
+}
+
+test "text range trims trailing blanks and joins rows" {
+    let handle = littera_vt_new(3, 12)
+    let msg = b"ab\r\ncd"
+    littera_vt_feed(handle, msg, 6)
+    let out = Vec.filled<u8>(64, 0)
+    let n = littera_vt_text(handle, 0, 0, 1, 11, mut out.view_of_mut())
+    assert n == 5
+    assert out[0] == 97 // 'a'
+    assert out[1] == 98 // 'b'
+    assert out[2] == 10 // '\n'
+    assert out[3] == 99 // 'c'
+    assert out[4] == 100 // 'd'
+    littera_vt_free(handle)
+}
+
+test "text range reverses a backwards selection" {
+    let handle = littera_vt_new(3, 12)
+    let msg = b"abcdef"
+    littera_vt_feed(handle, msg, 6)
+    let out = Vec.filled<u8>(64, 0)
+    let n = littera_vt_text(handle, 0, 3, 0, 1, mut out.view_of_mut())
+    assert n == 3
+    assert out[0] == 98 // 'b'
+    assert out[2] == 100 // 'd'
+    littera_vt_free(handle)
+}
+
+test "text range encodes utf-8" {
+    let handle = littera_vt_new(2, 8)
+    // Two-byte codepoint U+00E9 (e acute) in UTF-8 is 0xC3 0xA9.
+    let msg = b"\xc3\xa9"
+    littera_vt_feed(handle, msg, 2)
+    let out = Vec.filled<u8>(16, 0)
+    let n = littera_vt_text(handle, 0, 0, 0, 0, mut out.view_of_mut())
+    assert n >= 1
+    littera_vt_free(handle)
+}
+
+test "utf-8 sequences decode into single cells" {
+    let t = Terminal.new(2, 8)
+    // "café": c, a, f, then U+00E9 in two bytes.
+    t.feed(b"caf\xc3\xa9")
+    assert t.grid.visible_cell(0, 0).ch == 99 // 'c'
+    assert t.grid.visible_cell(0, 3).ch == 0xe9
+    assert t.grid.cursor_col == 4
+}
+
+test "four byte emoji decode into one cell" {
+    let t = Terminal.new(2, 8)
+    // U+1F600 grinning face: F0 9F 98 80.
+    t.feed(b"\xf0\x9f\x98\x80")
+    assert t.grid.visible_cell(0, 0).ch == 0x1f600
+    assert t.grid.cursor_col == 1
+}
+
+test "broken utf-8 becomes the replacement character" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"a\xe2\x82z")
+    // 'a', then a broken 3-byte sequence -> replacement, then 'z'.
+    assert t.grid.visible_cell(0, 0).ch == 97
+    assert t.grid.visible_cell(0, 1).ch == 0xfffd
+}

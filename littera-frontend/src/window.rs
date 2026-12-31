@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -73,6 +73,9 @@ struct App {
     mods: ModifiersState,
     window_title: String,
     clipboard: Option<arboard::Clipboard>,
+    selection: Option<((usize, usize), (usize, usize))>,
+    dragging: bool,
+    cursor_pos: (f64, f64),
 }
 
 impl App {
@@ -109,6 +112,72 @@ impl App {
         }
     }
 
+    /// Grid cell under a physical-pixel position.
+    fn cell_at(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let gpu = self.gpu.as_ref()?;
+        let (cw, ch) = gpu.cell_size();
+        let col = (x / cw as f64).floor().max(0.0) as usize;
+        let row = (y / ch as f64).floor().max(0.0) as usize;
+        Some((row, col))
+    }
+
+    fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let ((r0, c0), (r1, c1)) = self.selection?;
+        Some(if (r1, c1) < (r0, c0) {
+            (r1, c1, r0, c0)
+        } else {
+            (r0, c0, r1, c1)
+        })
+    }
+
+    fn copy_selection(&mut self) {
+        let Some((r0, c0, r1, c1)) = self.selection_bounds() else {
+            return;
+        };
+        let Some(term) = self.term.as_ref() else {
+            return;
+        };
+        let text = term.text_range(r0, c0, r1, c1);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(cb) = self.clipboard.as_mut() {
+            let _ = cb.set_text(text);
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(cb) = self.clipboard.as_mut() else {
+            return;
+        };
+        if let Ok(text) = cb.get_text() {
+            if let Some(pty) = self.pty.as_ref() {
+                pty.write(text.as_bytes());
+            }
+        }
+    }
+
+    /// Copy and paste shortcuts; returns true when the key was consumed.
+    fn handle_clipboard_key(&mut self, ev: &KeyEvent) -> bool {
+        let ctrl_shift = self.mods.control_key() && self.mods.shift_key();
+        let cmd = self.mods.super_key();
+        match &ev.logical_key {
+            Key::Character(s) if s.eq_ignore_ascii_case("c") && (ctrl_shift || cmd) => {
+                self.copy_selection();
+                true
+            }
+            Key::Character(s) if s.eq_ignore_ascii_case("v") && (ctrl_shift || cmd) => {
+                self.paste_clipboard();
+                true
+            }
+            Key::Named(NamedKey::Insert) if self.mods.shift_key() && !self.mods.control_key() => {
+                self.paste_clipboard();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Apply a title set by the program through OSC 0/2.
     fn sync_window_title(&mut self) {
         let Some(term) = self.term.as_ref() else {
@@ -142,6 +211,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        let bounds = self.selection_bounds();
         let (Some(gpu), Some(term), Some(config), Some(surface)) = (
             self.gpu.as_mut(),
             self.term.as_mut(),
@@ -167,6 +237,7 @@ impl App {
         let cells = term.snapshot();
         let (crow, ccol, cvis) = term.cursor();
         let scroll_view = term.scroll(0);
+        gpu.set_selection(bounds);
         gpu.set_cursor(if cvis && scroll_view == 0 {
             Some((crow, ccol))
         } else {
@@ -340,11 +411,45 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == winit::event::MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            let (x, y) = self.cursor_pos;
+                            if let Some(cell) = self.cell_at(x, y) {
+                                self.selection = Some((cell, cell));
+                                self.dragging = true;
+                            }
+                        }
+                        ElementState::Released => self.dragging = false,
+                    }
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x, position.y);
+                if self.dragging {
+                    if let (Some(cell), Some((anchor, _))) =
+                        (self.cell_at(position.x, position.y), self.selection)
+                    {
+                        self.selection = Some((anchor, cell));
+                        if let Some(window) = self.window.as_ref() {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
+                if key_event.state == ElementState::Pressed && self.handle_clipboard_key(&key_event)
+                {
+                    return;
+                }
                 let pressed = key_event.state == ElementState::Pressed;
                 if let Some(bytes) = encode_key(
                     &key_event.logical_key,
@@ -381,6 +486,9 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         mods: ModifiersState::empty(),
         window_title: String::new(),
         clipboard: arboard::Clipboard::new().ok(),
+        selection: None,
+        dragging: false,
+        cursor_pos: (0.0, 0.0),
     };
     event_loop
         .run_app(&mut app)

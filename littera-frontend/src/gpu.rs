@@ -91,6 +91,7 @@ pub struct GpuRenderer {
     vertex_buf: Option<(wgpu::Buffer, u64)>,
     raster: GridRenderer,
     cursor: Option<(usize, usize)>,
+    selection: Option<(usize, usize, usize, usize)>,
 }
 
 impl GpuRenderer {
@@ -240,6 +241,7 @@ impl GpuRenderer {
             vertex_buf: None,
             raster: GridRenderer::new(family, font_size, scale),
             cursor: None,
+            selection: None,
         })
     }
 
@@ -270,6 +272,11 @@ impl GpuRenderer {
     /// Show the block cursor at this (row, col), or hide it with None.
     pub fn set_cursor(&mut self, cursor: Option<(usize, usize)>) {
         self.cursor = cursor;
+    }
+
+    /// Highlight a selection: (start_row, start_col, end_row, end_col).
+    pub fn set_selection(&mut self, selection: Option<(usize, usize, usize, usize)>) {
+        self.selection = selection;
     }
 
     /// Rasterize a character into the atlas on demand.
@@ -391,10 +398,34 @@ impl GpuRenderer {
                 let x = col as f32 * cell_w;
                 let y = row as f32 * cell_h;
 
-                let is_cursor = self.cursor == Some((row, col));
+                let selected = match self.selection {
+                    Some((sr, sc, er, ec)) => {
+                        let (sr, sc, er, ec) = if (er, ec) < (sr, sc) {
+                            (er, ec, sr, sc)
+                        } else {
+                            (sr, sc, er, ec)
+                        };
+                        (row > sr || (row == sr && col >= sc))
+                            && (row < er || (row == er && col <= ec))
+                    }
+                    None => false,
+                };
+                let is_cursor = self.cursor == Some((row, col)) && !selected;
                 let inverse = (cell.flags & 8) != 0 || is_cursor;
                 let eff_bg = if inverse { cell.fg } else { cell.bg };
                 let eff_fg = if inverse { cell.bg } else { cell.fg };
+
+                if selected {
+                    // Selection highlight (same tone the rust build uses).
+                    push_quad(
+                        &mut verts,
+                        (x, y, cell_w, cell_h),
+                        [white_uv[0], white_uv[1], white_uv[0], white_uv[1]],
+                        [0.149, 0.310, 0.471, 1.0],
+                        2.0,
+                        screen,
+                    );
+                }
 
                 // Background: only needed when it differs from the clear color.
                 if eff_bg != 0 || inverse {

@@ -23,6 +23,15 @@ extern "C" {
     fn littera_vt_title(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_cwd(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_clipboard(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_text(
+        handle: u64,
+        r0: u64,
+        c0: u64,
+        r1: u64,
+        c1: u64,
+        out: *mut u8,
+        out_len: u64,
+    ) -> u64;
     fn littera_vt_free(handle: u64);
 
     // Blood embedding runtime: a foreign thread must register before calling
@@ -171,6 +180,25 @@ impl Terminal {
         self.read_bytes(littera_vt_clipboard, "littera_vt_clipboard")
     }
 
+    /// Text between two grid positions (inclusive), rows joined by LF.
+    pub fn text_range(&self, r0: usize, c0: usize, r1: usize, c1: usize) -> String {
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = unsafe {
+            littera_vt_text(
+                self.handle,
+                r0 as u64,
+                c0 as u64,
+                r1 as u64,
+                c1 as u64,
+                buf.as_mut_ptr(),
+                buf.len() as u64,
+            )
+        } as usize;
+        assert_no_trap("littera_vt_text");
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
@@ -302,6 +330,17 @@ mod tests {
         term.feed(b"\x1b]52;c;aGk=\x07");
         assert_eq!(term.take_clipboard(), b"hi");
         assert!(term.take_clipboard().is_empty());
+    }
+
+    #[test]
+    fn selection_text_crosses_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(3, 16);
+        term.feed(b"hello world\r\nsecond");
+        assert_eq!(term.text_range(0, 0, 0, 4), "hello");
+        assert_eq!(term.text_range(0, 6, 0, 10), "world");
+        assert_eq!(term.text_range(0, 0, 1, 5), "hello world\nsecond");
+        assert_eq!(term.text_range(1, 2, 0, 1), "ello world\nsec");
     }
 
     #[test]

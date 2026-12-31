@@ -30,6 +30,8 @@ pub struct Terminal {
     title: Vec<u8>,
     cwd: Vec<u8>,
     clipboard: Vec<u8>,
+    pending_ch: u32,
+    pending_need: u64,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -47,6 +49,8 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         title: Vec.new(),
         cwd: Vec.new(),
         clipboard: Vec.new(),
+        pending_ch: 0,
+        pending_need: 0,
     }
 }
 
@@ -67,7 +71,58 @@ pub fn Terminal.resize(mut t: Terminal, rows: u64, cols: u64) {
 /// Feed raw bytes into the terminal.
 pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
     for b in bytes {
-        let action = t.parser.advance_action(b)
+        // Assemble UTF-8 sequences before the parser sees the bytes: the
+        // escape state machine is ASCII, so multi-byte characters are
+        // decoded here and then printed as a single codepoint.
+        if t.pending_need > 0 {
+            if b >= 0x80 && b <= 0xbf {
+                t.pending_ch = (t.pending_ch << 6u32) | (b & 0x3fu8).to_u32()
+                t.pending_need = t.pending_need - 1
+                if t.pending_need == 0 {
+                    let cp = t.pending_ch
+                    t.pending_ch = 0
+                    t.grid.view_reset()
+                    t.grid.print_styled(cp, t.fg, t.bg, t.flags)
+                }
+            } else {
+                // Broken sequence: emit the replacement character and
+                // reprocess this byte normally.
+                t.pending_need = 0
+                t.pending_ch = 0
+                t.grid.view_reset()
+                t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags)
+                t.feed_byte(b)
+            }
+            continue
+        }
+        if b >= 0xc2 && b <= 0xdf {
+            t.pending_ch = (b & 0x1fu8).to_u32()
+            t.pending_need = 1
+            continue
+        }
+        if b >= 0xe0 && b <= 0xef {
+            t.pending_ch = (b & 0x0fu8).to_u32()
+            t.pending_need = 2
+            continue
+        }
+        if b >= 0xf0 && b <= 0xf4 {
+            t.pending_ch = (b & 0x07u8).to_u32()
+            t.pending_need = 3
+            continue
+        }
+        if b >= 0x80 {
+            // Stray continuation or 0xF5..0xFF: replacement character.
+            t.grid.view_reset()
+            t.grid.print_styled(0xfffdu32, t.fg, t.bg, t.flags)
+            continue
+        }
+        t.feed_byte(b)
+    }
+}
+
+/// Feed one ASCII byte through the escape parser.
+pub fn Terminal.feed_byte(mut t: Terminal, b: u8) {
+    let action = t.parser.advance_action(b)
         match action {
             Action.Print { ch } => {
                 t.grid.view_reset()
@@ -90,7 +145,6 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
             },
             Action.None => {},
         }
-    }
 }
 
 /// Handle a public CSI sequence: cursor movement, erase, margins.
