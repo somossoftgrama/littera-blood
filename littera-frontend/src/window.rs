@@ -40,6 +40,19 @@ pub enum TabAction {
     Prev,
     Quit,
     Rename,
+    MoveLeft,
+    MoveRight,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollHalfUp,
+    ScrollHalfDown,
+    ScrollTop,
+    ScrollBottom,
+    ClearHistory,
+    ToggleFullscreen,
 }
 
 /// Map a key press to a tab action, if it is one.
@@ -54,6 +67,8 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
         Key::Character(s) if s.eq_ignore_ascii_case("w") && (cmd || (ctrl && shift)) => {
             Some(TabAction::Close)
         }
+        Key::Named(NamedKey::PageUp) if ctrl && shift => Some(TabAction::ScrollHalfUp),
+        Key::Named(NamedKey::PageDown) if ctrl && shift => Some(TabAction::ScrollHalfDown),
         Key::Named(NamedKey::Tab) if ctrl => Some(if shift {
             TabAction::Prev
         } else {
@@ -67,6 +82,27 @@ pub fn tab_shortcut(logical_key: &Key, mods: ModifiersState) -> Option<TabAction
             Some(TabAction::Quit)
         }
         Key::Named(NamedKey::F2) => Some(TabAction::Rename),
+        // Tab reordering: Ctrl+Shift+Alt+Left/Right.
+        Key::Named(NamedKey::ArrowLeft) if mods.control_key() && shift && mods.alt_key() => {
+            Some(TabAction::MoveLeft)
+        }
+        Key::Named(NamedKey::ArrowRight) if mods.control_key() && shift && mods.alt_key() => {
+            Some(TabAction::MoveRight)
+        }
+        // Zoom: Ctrl/Cmd with =/+ and -, and 0 to reset.
+        Key::Character(s) if (s == "=" || s == "+") && (ctrl || cmd) => Some(TabAction::ZoomIn),
+        Key::Character(s) if s == "-" && (ctrl || cmd) => Some(TabAction::ZoomOut),
+        Key::Character(s) if s == "0" && (ctrl || cmd) => Some(TabAction::ZoomReset),
+        // Scrollback navigation.
+        Key::Named(NamedKey::PageUp) if shift && !ctrl => Some(TabAction::ScrollPageUp),
+        Key::Named(NamedKey::PageDown) if shift && !ctrl => Some(TabAction::ScrollPageDown),
+        Key::Named(NamedKey::Home) if ctrl && shift => Some(TabAction::ScrollTop),
+        Key::Named(NamedKey::End) if ctrl && shift => Some(TabAction::ScrollBottom),
+        // History and window.
+        Key::Character(s) if s.eq_ignore_ascii_case("k") && ctrl && shift => {
+            Some(TabAction::ClearHistory)
+        }
+        Key::Named(NamedKey::F11) => Some(TabAction::ToggleFullscreen),
         _ => None,
     }
 }
@@ -314,6 +350,8 @@ struct App {
     pending_exit: Option<Instant>,
     /// Button held during a reported drag (xterm button code).
     held_button: Option<u8>,
+    /// Logical font size in use (config value, then zoomed with the keyboard).
+    font_size: f32,
     /// Link under the pointer, echoed in the window title.
     hovered_link: Option<String>,
     /// Cursor blink phase and the deadline of the next toggle.
@@ -651,6 +689,66 @@ impl App {
         }
     }
 
+    /// Recompute the grid after a font change and repaint.
+    fn apply_font_size(&mut self, size: f32) {
+        let size = size.clamp(6.0, 40.0);
+        self.font_size = size;
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_font_size(size, scale);
+        }
+        self.sync_grid_size();
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    fn zoom(&mut self, delta: f32) {
+        let next = if delta == 0.0 {
+            self.settings.font.size
+        } else {
+            self.font_size + delta
+        };
+        self.apply_font_size(next);
+    }
+
+    /// Scroll the active tab's viewport by `lines` (positive looks back).
+    fn scroll_active(&mut self, lines: i64) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.term.scroll(lines);
+        }
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Move the active tab one slot left or right.
+    fn move_tab(&mut self, delta: isize) {
+        let len = self.tabs.len();
+        if len < 2 {
+            return;
+        }
+        let target = self.active as isize + delta;
+        if target < 0 || target >= len as isize {
+            return;
+        }
+        let target = target as usize;
+        self.tabs.swap(self.active, target);
+        self.active = target;
+        self.selection = None;
+    }
+
+    /// Rows in the active terminal (one page for scrolling).
+    fn page_rows(&self) -> i64 {
+        self.active_tab()
+            .map(|t| t.term.rows() as i64)
+            .unwrap_or(24)
+    }
+
     /// Mouse reporting state of the active tab.
     fn mouse_state(&self) -> (u16, bool) {
         self.active_tab()
@@ -689,6 +787,11 @@ impl App {
                 true
             }
             Key::Character(s) if s.eq_ignore_ascii_case("v") && (ctrl_shift || cmd) => {
+                self.paste_clipboard();
+                true
+            }
+            // Plain Ctrl+V pastes too, matching the rust build's default binding.
+            Key::Character(s) if s.eq_ignore_ascii_case("v") && self.mods.control_key() => {
                 self.paste_clipboard();
                 true
             }
@@ -1092,7 +1195,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 self.dragging = true;
                             }
                         }
-                        ElementState::Released => self.dragging = false,
+                        ElementState::Released => {
+                            self.dragging = false;
+                            if self.settings.selection.save_to_clipboard && self.selection.is_some()
+                            {
+                                self.copy_selection();
+                            }
+                        }
                     }
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
@@ -1149,6 +1258,49 @@ impl ApplicationHandler<UserEvent> for App {
                                 return;
                             }
                             TabAction::Rename => self.open_rename(),
+                            TabAction::MoveLeft => self.move_tab(-1),
+                            TabAction::MoveRight => self.move_tab(1),
+                            TabAction::ZoomIn => self.zoom(1.0),
+                            TabAction::ZoomOut => self.zoom(-1.0),
+                            TabAction::ZoomReset => self.zoom(0.0),
+                            TabAction::ScrollPageUp => {
+                                let rows = self.page_rows();
+                                self.scroll_active(rows);
+                            }
+                            TabAction::ScrollPageDown => {
+                                let rows = self.page_rows();
+                                self.scroll_active(-rows);
+                            }
+                            TabAction::ScrollHalfUp => {
+                                let half = (self.page_rows() / 2).max(1);
+                                self.scroll_active(half);
+                            }
+                            TabAction::ScrollHalfDown => {
+                                let half = (self.page_rows() / 2).max(1);
+                                self.scroll_active(-half);
+                            }
+                            TabAction::ScrollTop => self.scroll_active(1_000_000),
+                            TabAction::ScrollBottom => self.scroll_active(-1_000_000),
+                            TabAction::ClearHistory => {
+                                let limit = self.settings.scrollback;
+                                if let Some(tab) = self.active_tab_mut() {
+                                    tab.term.set_scrollback(0);
+                                    tab.term.set_scrollback(limit);
+                                }
+                                if let Some(window) = self.window.as_ref() {
+                                    window.request_redraw();
+                                }
+                            }
+                            TabAction::ToggleFullscreen => {
+                                if let Some(window) = self.window.as_ref() {
+                                    let next = if window.fullscreen().is_some() {
+                                        None
+                                    } else {
+                                        Some(winit::window::Fullscreen::Borderless(None))
+                                    };
+                                    window.set_fullscreen(next);
+                                }
+                            }
                         }
                         if let Some(window) = self.window.as_ref() {
                             window.request_redraw();
@@ -1186,6 +1338,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         eprintln!("{warning}");
     }
     let theme = Theme::from_config(&cfg.theme);
+    let cfg_font_size = cfg.font.size;
     let shell = if shell.is_empty() {
         cfg.shell
             .clone()
@@ -1216,6 +1369,7 @@ pub fn run(shell: &str) -> std::io::Result<()> {
         rename: None,
         pending_exit: None,
         held_button: None,
+        font_size: cfg_font_size,
         hovered_link: None,
         blink_on: true,
         blink_next: None,
@@ -1424,6 +1578,70 @@ mod tests {
         );
         // Plain typing is not a tab action.
         assert_eq!(tab_shortcut(&Key::Character("t".into()), none), None);
+    }
+
+    #[test]
+    fn zoom_and_scroll_shortcuts_follow_the_rust_bindings() {
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let shift = ModifiersState::SHIFT;
+        assert_eq!(
+            tab_shortcut(&Key::Character("=".into()), ctrl),
+            Some(TabAction::ZoomIn)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("+".into()), ctrl),
+            Some(TabAction::ZoomIn)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("=".into()), ModifiersState::SUPER),
+            Some(TabAction::ZoomIn)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("-".into()), ctrl),
+            Some(TabAction::ZoomOut)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("0".into()), ctrl),
+            Some(TabAction::ZoomReset)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::PageUp), shift),
+            Some(TabAction::ScrollPageUp)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::PageDown), shift),
+            Some(TabAction::ScrollPageDown)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::PageUp), ctrl_shift),
+            Some(TabAction::ScrollHalfUp)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::Home), ctrl_shift),
+            Some(TabAction::ScrollTop)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::End), ctrl_shift),
+            Some(TabAction::ScrollBottom)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Character("k".into()), ctrl_shift),
+            Some(TabAction::ClearHistory)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::F11), ModifiersState::empty()),
+            Some(TabAction::ToggleFullscreen)
+        );
+        let csa = ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT;
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::ArrowLeft), csa),
+            Some(TabAction::MoveLeft)
+        );
+        assert_eq!(
+            tab_shortcut(&Key::Named(NamedKey::ArrowRight), csa),
+            Some(TabAction::MoveRight)
+        );
     }
 
     #[test]

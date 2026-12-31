@@ -109,6 +109,10 @@ pub struct GpuRenderer {
     /// Margin between the window edge and the first cell, in physical pixels.
     padding: (f32, f32),
     cursor_style: CursorStyle,
+    /// Font inputs kept so zoom can rebuild the raster and atlas.
+    font_family: String,
+    font_size: f32,
+    scale: f32,
 }
 
 impl GpuRenderer {
@@ -265,6 +269,9 @@ impl GpuRenderer {
             ),
             padding: (0.0, 0.0),
             cursor_style: CursorStyle::Block,
+            font_family: family.to_string(),
+            font_size,
+            scale,
         })
     }
 
@@ -305,6 +312,35 @@ impl GpuRenderer {
     /// Shape of the cursor.
     pub fn set_cursor_style(&mut self, style: CursorStyle) {
         self.cursor_style = style;
+    }
+
+    /// Current logical font size.
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    /// Change the font size, rebuilding the raster metrics and the glyph atlas.
+    pub fn set_font_size(&mut self, font_size: f32, scale: f32) {
+        if (font_size - self.font_size).abs() < f32::EPSILON && (scale - self.scale).abs() < 1e-6 {
+            return;
+        }
+        self.font_size = font_size;
+        self.scale = scale;
+        self.raster = GridRenderer::new(&self.font_family, font_size, scale);
+        // Glyph bitmaps are size specific: drop the cache and start a fresh atlas
+        // (texel 0 stays the solid white fill used by quads).
+        self.glyphs.clear();
+        for byte in self.atlas_data.iter_mut() {
+            *byte = 0;
+        }
+        self.atlas_data[0] = 0xff;
+        self.atlas_data[1] = 0xff;
+        self.atlas_data[2] = 0xff;
+        self.atlas_data[3] = 0xff;
+        self.atlas_x = 1;
+        self.atlas_y = 0;
+        self.atlas_row_h = 1;
+        self.atlas_dirty = true;
     }
 
     /// Highlight a selection: (start_row, start_col, end_row, end_col).
@@ -825,6 +861,36 @@ mod tests {
             hits > 20,
             "expected orange blocks in the render, found {hits} pixels (w={w})"
         );
+    }
+
+    #[test]
+    fn font_size_change_rebuilds_metrics_and_keeps_rendering() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 10);
+        term.feed(b"AAA");
+        let cells = term.snapshot();
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            return;
+        };
+        let (w14, h14) = gpu.cell_size();
+        gpu.set_font_size(24.0, 1.0);
+        let (w24, h24) = gpu.cell_size();
+        assert!(
+            w24 > w14,
+            "cell width should grow with the font ({w14} -> {w24})"
+        );
+        assert!(
+            h24 > h14,
+            "cell height should grow with the font ({h14} -> {h24})"
+        );
+        assert_eq!(gpu.font_size(), 24.0);
+        let theme = Theme::default();
+        let (w, h, rgba) = gpu.render_to_rgba(&cells, 10, 2, theme);
+        assert!(
+            ink_count(&rgba, theme.bg) > 20,
+            "glyphs must still render after zoom"
+        );
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
     }
 
     #[test]

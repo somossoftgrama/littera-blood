@@ -66,8 +66,15 @@ means "pick the platform default".
 | Previous tab | Ctrl+Shift+Tab, Cmd+Shift+[, Ctrl+PageUp | Ctrl+Shift+Tab, Ctrl+PageUp |
 | Rename tab | F2 | F2 |
 | Quit | Cmd+Q | Ctrl+Shift+Q |
-| Copy selection | Cmd+C | Ctrl+Shift+C |
-| Paste | Cmd+V | Ctrl+Shift+V, Shift+Insert |
+| Copy selection | Cmd+C | Ctrl+Shift+C, Ctrl+Insert |
+| Paste | Cmd+V | Ctrl+V, Ctrl+Shift+V, Shift+Insert |
+| Zoom in / out / reset | Cmd+=, Cmd+-, Cmd+0 | Ctrl+= or Ctrl++, Ctrl+-, Ctrl+0 |
+| Scroll one page | Shift+PageUp / Shift+PageDown | Shift+PageUp / Shift+PageDown |
+| Scroll half a page | Ctrl+Shift+PageUp / PageDown | Ctrl+Shift+PageUp / PageDown |
+| Scroll to top / bottom | Ctrl+Shift+Home / End | Ctrl+Shift+Home / End |
+| Clear scrollback | Ctrl+Shift+K | Ctrl+Shift+K |
+| Fullscreen | F11 | F11 |
+| Move tab left / right | Ctrl+Shift+Alt+Left / Right | Ctrl+Shift+Alt+Left / Right |
 
 Clicking a tab switches to it and clicking its `x` closes it. Closing the window
 or the last tab while a shell is still running asks for a second press within

@@ -94,6 +94,22 @@ impl Default for CursorConfig {
     }
 }
 
+/// Selection behaviour, mirroring `littera-config`'s `[selection]` table.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SelectionConfig {
+    /// Copy to the clipboard as soon as a selection is finished.
+    pub save_to_clipboard: bool,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> SelectionConfig {
+        SelectionConfig {
+            save_to_clipboard: false,
+        }
+    }
+}
+
 /// Runtime knobs that map onto frontend and core behaviour.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
@@ -115,6 +131,7 @@ pub struct Config {
     pub term: String,
     /// Lines scrolled per wheel notch.
     pub mouse: MouseConfig,
+    pub selection: SelectionConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -144,6 +161,7 @@ impl Default for Config {
             osc52: "only_copy".into(),
             term: "xterm-256color".into(),
             mouse: MouseConfig::default(),
+            selection: SelectionConfig::default(),
         }
     }
 }
@@ -331,6 +349,13 @@ mod tests {
         assert_eq!(cfg.font.line_height, 1.25);
         assert_eq!(cfg.theme.background, "#141416");
         assert_eq!(cfg.scrollback, 10_000);
+    }
+
+    #[test]
+    fn selection_save_to_clipboard_is_read() {
+        assert!(!parse("").unwrap().selection.save_to_clipboard);
+        let cfg = parse("[selection]\nsave_to_clipboard = true\n").unwrap();
+        assert!(cfg.selection.save_to_clipboard);
     }
 
     #[test]
