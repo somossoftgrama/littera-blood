@@ -65,7 +65,9 @@ test "four byte emoji decode into one cell" {
     // U+1F600 grinning face: F0 9F 98 80.
     t.feed(b"\xf0\x9f\x98\x80")
     assert t.grid.visible_cell(0, 0).ch == 0x1f600
-    assert t.grid.cursor_col == 1
+    // A wide glyph takes two cells: the second one is the continuation.
+    assert t.grid.cursor_col == 2
+    assert t.grid.visible_cell(0, 1).ch == 0
 }
 
 test "broken utf-8 becomes the replacement character" {

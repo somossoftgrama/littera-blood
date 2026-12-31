@@ -1,5 +1,12 @@
 namespace littera_vt
 
+/// Flags packed into `Cell.flags`.
+pub const FLAG_BOLD: u16 = 1
+pub const FLAG_ITALIC: u16 = 2
+pub const FLAG_UNDERLINE: u16 = 4
+pub const FLAG_INVERSE: u16 = 8
+pub const FLAG_WIDE: u16 = 16
+
 /// A single terminal cell (character + attributes).
 @derive(Copy, Eq)
 pub struct Cell {
@@ -129,7 +136,9 @@ pub fn Grid.snapshot_bytes(g: Grid, mut out: [u8]) -> u64 {
 
 /// Print a character with explicit colors and flags, advancing the cursor.
 pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
-    if g.cursor_col >= g.cols {
+    let wide = is_wide(ch)
+    // A wide character needs two free cells; wrap early when only one is left.
+    if g.cursor_col >= g.cols || (wide && g.cursor_col + 1 >= g.cols) {
         g.cursor_col = 0
         if g.cursor_row == g.bottom {
             let (top, bottom) = (g.top, g.bottom)
@@ -144,8 +153,15 @@ pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
     }
     let row_idx = g.cursor_row
     let col_idx = g.cursor_col
-    g.rows[row_idx].cells[col_idx] = Cell { ch: ch, fg: fg, bg: bg, flags: flags }
-    g.cursor_col = g.cursor_col + 1
+    let extra = if wide { FLAG_WIDE } else { 0u16 }
+    g.rows[row_idx].cells[col_idx] = Cell { ch: ch, fg: fg, bg: bg, flags: flags | extra }
+    if wide && col_idx + 1 < g.cols {
+        // Right half of the wide glyph: marked by ch == 0.
+        g.rows[row_idx].cells[col_idx + 1] = Cell { ch: 0, fg: fg, bg: bg, flags: flags }
+        g.cursor_col = g.cursor_col + 2
+    } else {
+        g.cursor_col = g.cursor_col + 1
+    }
 }
 
 /// Scroll the grid up by one line.
@@ -527,4 +543,24 @@ pub fn Grid.insert_chars(mut g: Grid, n: u64) {
         i = i - 1
     }
     g.rows[r].blank_from(c, c + n)
+}
+
+/// East Asian wide / fullwidth and emoji codepoints occupy two cells.
+pub fn is_wide(ch: u32) -> bool {
+    if ch < 0x1100u32 { return false }
+    (ch >= 0x1100u32 && ch <= 0x115fu32)
+        || (ch >= 0x2e80u32 && ch <= 0x303eu32)
+        || (ch >= 0x3041u32 && ch <= 0x33ffu32)
+        || (ch >= 0x3400u32 && ch <= 0x4dbfu32)
+        || (ch >= 0x4e00u32 && ch <= 0x9fffu32)
+        || (ch >= 0xa000u32 && ch <= 0xa4cfu32)
+        || (ch >= 0xac00u32 && ch <= 0xd7a3u32)
+        || (ch >= 0xf900u32 && ch <= 0xfaffu32)
+        || (ch >= 0xfe10u32 && ch <= 0xfe19u32)
+        || (ch >= 0xfe30u32 && ch <= 0xfe6fu32)
+        || (ch >= 0xff00u32 && ch <= 0xff60u32)
+        || (ch >= 0xffe0u32 && ch <= 0xffe6u32)
+        || (ch >= 0x1f300u32 && ch <= 0x1f64fu32)
+        || (ch >= 0x1f900u32 && ch <= 0x1f9ffu32)
+        || (ch >= 0x20000u32 && ch <= 0x3fffdu32)
 }

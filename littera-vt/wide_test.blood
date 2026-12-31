@@ -1,0 +1,43 @@
+namespace littera_vt
+
+test "cjk character occupies two cells" {
+    let t = Terminal.new(2, 8)
+    // U+4E2D (zhong) in UTF-8: E4 B8 AD.
+    t.feed(b"\xe4\xb8\xad")
+    let lead = t.grid.visible_cell(0, 0)
+    assert lead.ch == 0x4e2d
+    assert lead.flags & FLAG_WIDE != 0
+    assert t.grid.visible_cell(0, 1).ch == 0
+    assert t.grid.cursor_col == 2
+}
+
+test "wide glyph wraps when only one cell is left" {
+    let t = Terminal.new(3, 5)
+    t.feed(b"abcd")
+    // Only one column left, so the wide glyph goes to the next row.
+    t.feed(b"\xe4\xb8\xad")
+    assert t.grid.visible_cell(0, 4).ch == 32
+    assert t.grid.visible_cell(1, 0).ch == 0x4e2d
+    assert t.grid.visible_cell(1, 1).ch == 0
+    assert t.grid.cursor_row == 1
+    assert t.grid.cursor_col == 2
+}
+
+test "ascii is not wide" {
+    assert !is_wide(65)
+    assert is_wide(0x4e2d)
+    assert is_wide(0x1f600)
+}
+
+test "text selection skips continuation cells" {
+    let handle = littera_vt_new(2, 8)
+    let msg = b"\xe4\xb8\xadx"
+    littera_vt_feed(handle, msg, 4)
+    let out = Vec.filled<u8>(32, 0)
+    let n = littera_vt_text(handle, 0, 0, 0, 2, mut out.view_of_mut())
+    // Two-byte-style: wide char is 3 UTF-8 bytes plus 'x' = 4 bytes total.
+    assert n == 4
+    assert out[0] == 0xe4
+    assert out[3] == 120 // 'x'
+    littera_vt_free(handle)
+}

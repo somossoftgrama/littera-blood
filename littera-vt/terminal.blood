@@ -9,12 +9,6 @@ pub enum Action {
     None,
 }
 
-/// Flags packed into `Cell.flags`.
-pub const FLAG_BOLD: u16 = 1
-pub const FLAG_ITALIC: u16 = 2
-pub const FLAG_UNDERLINE: u16 = 4
-pub const FLAG_INVERSE: u16 = 8
-
 /// The terminal state machine integrating the parser and the grid.
 pub struct Terminal {
     parser: Parser,
