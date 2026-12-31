@@ -88,6 +88,25 @@ impl App {
         }
     }
 
+    /// Keep the Blood grid and the PTY in step with the window size.
+    fn sync_grid_size(&mut self) {
+        let (Some(gpu), Some(config)) = (self.gpu.as_ref(), self.config.as_ref()) else {
+            return;
+        };
+        let (cell_w, cell_h) = gpu.cell_size();
+        let cols = ((config.width as f32 / cell_w).floor() as usize).max(8);
+        let rows = ((config.height as f32 / cell_h).floor() as usize).max(2);
+        let Some(term) = self.term.as_mut() else {
+            return;
+        };
+        if cols != term.cols() || rows != term.rows() {
+            term.resize(rows, cols);
+            if let Some(pty) = self.pty.as_ref() {
+                pty.resize(cols as u16, rows as u16);
+            }
+        }
+    }
+
     fn redraw(&mut self) {
         let (Some(gpu), Some(term), Some(config), Some(surface)) = (
             self.gpu.as_mut(),
@@ -259,6 +278,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.resize_surface(size.width, size.height);
+                self.sync_grid_size();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }

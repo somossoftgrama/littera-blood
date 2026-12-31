@@ -1,0 +1,161 @@
+namespace littera_vt
+
+/// Actions produced by the parser.
+pub enum Action {
+    Print { ch: u32 },
+    Execute { b: u8 },
+    CsiDispatch { action: u8, params: [u16; 16], count: u64, private_marker: u8 },
+    OscDispatch { buffer: Vec<u8> },
+    None,
+}
+
+/// Flags packed into `Cell.flags`.
+pub const FLAG_BOLD: u16 = 1
+pub const FLAG_ITALIC: u16 = 2
+pub const FLAG_UNDERLINE: u16 = 4
+pub const FLAG_INVERSE: u16 = 8
+
+/// The terminal state machine integrating the parser and the grid.
+pub struct Terminal {
+    parser: Parser,
+    grid: Grid,
+    fg: u32,
+    bg: u32,
+    flags: u16,
+}
+
+pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
+    Terminal {
+        parser: Parser.new(),
+        grid: Grid.new(rows, cols),
+        fg: 0,
+        bg: 0,
+        flags: 0,
+    }
+}
+
+/// Resize the grid, keeping the content that still fits.
+pub fn Terminal.resize(mut t: Terminal, rows: u64, cols: u64) {
+    t.grid.resize(rows, cols)
+}
+
+/// Feed raw bytes into the terminal.
+pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
+    for b in bytes {
+        let action = t.parser.advance_action(b)
+        match action {
+            Action.Print { ch } => t.grid.print_styled(ch, t.fg, t.bg, t.flags),
+            Action.Execute { b } => t.grid.execute(b),
+            Action.CsiDispatch { action, params, count, private_marker } => {
+                if private_marker == 0 && action == 109 { // 'm' -> SGR
+                    t.sgr(params, count)
+                }
+            },
+            Action.OscDispatch { buffer } => {
+                // Handle OSC actions (window title, colors, etc.)
+            },
+            Action.None => {},
+        }
+    }
+}
+
+/// Apply a Select Graphic Rendition sequence.
+pub fn Terminal.sgr(mut t: Terminal, params: [u16; 16], count: u64) {
+    let i: u64 = 0
+    while i < count && i < 16 {
+        let p = params[i]
+        if p == 0 {
+            t.fg = 0
+            t.bg = 0
+            t.flags = 0
+        } else if p == 1 {
+            t.flags = t.flags | FLAG_BOLD
+        } else if p == 3 {
+            t.flags = t.flags | FLAG_ITALIC
+        } else if p == 4 {
+            t.flags = t.flags | FLAG_UNDERLINE
+        } else if p == 7 {
+            t.flags = t.flags | FLAG_INVERSE
+        } else if p == 22 {
+            t.flags = t.flags & (65535u16 - FLAG_BOLD)
+        } else if p == 23 {
+            t.flags = t.flags & (65535u16 - FLAG_ITALIC)
+        } else if p == 24 {
+            t.flags = t.flags & (65535u16 - FLAG_UNDERLINE)
+        } else if p == 27 {
+            t.flags = t.flags & (65535u16 - FLAG_INVERSE)
+        } else if p >= 30 && p <= 37 {
+            t.fg = palette_color(p - 30)
+        } else if p >= 90 && p <= 97 {
+            t.fg = palette_color(p - 90 + 8)
+        } else if p == 39 {
+            t.fg = 0
+        } else if p >= 40 && p <= 47 {
+            t.bg = palette_color(p - 40)
+        } else if p >= 100 && p <= 107 {
+            t.bg = palette_color(p - 100 + 8)
+        } else if p == 49 {
+            t.bg = 0
+        } else if p == 38 || p == 48 {
+            // Extended color: 38;5;n (256 palette) or 38;2;r;g;b (truecolor).
+            let mode = if i + 1 < 16 { params[i + 1] } else { 0 }
+            if mode == 5 {
+                let idx = if i + 2 < 16 { params[i + 2] } else { 0 }
+                let c = palette_color(idx)
+                if p == 38 { t.fg = c } else { t.bg = c }
+                i = i + 2
+            } else if mode == 2 {
+                let r = if i + 2 < 16 { params[i + 2] } else { 0 }
+                let g = if i + 3 < 16 { params[i + 3] } else { 0 }
+                let b2 = if i + 4 < 16 { params[i + 4] } else { 0 }
+                let c = (r.to_u32() << 16) | (g.to_u32() << 8) | b2.to_u32()
+                if p == 38 { t.fg = c } else { t.bg = c }
+                i = i + 4
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Map an ANSI palette index (0..255) to 0xRRGGBB.
+pub fn palette_color(idx: u16) -> u32 {
+    if idx == 0 { 0x000000u32 }
+    else if idx == 1 { 0xcd3131u32 }
+    else if idx == 2 { 0x0dbc79u32 }
+    else if idx == 3 { 0xe5e510u32 }
+    else if idx == 4 { 0x2472c8u32 }
+    else if idx == 5 { 0xbc3fbcu32 }
+    else if idx == 6 { 0x11a8cdu32 }
+    else if idx == 7 { 0xe5e5e5u32 }
+    else if idx == 8 { 0x666666u32 }
+    else if idx == 9 { 0xf14c4cu32 }
+    else if idx == 10 { 0x23d18bu32 }
+    else if idx == 11 { 0xf5f543u32 }
+    else if idx == 12 { 0x3b8eeau32 }
+    else if idx == 13 { 0xd670d6u32 }
+    else if idx == 14 { 0x29b8dbu32 }
+    else if idx == 15 { 0xffffffu32 }
+    else if idx < 16 { 0 }
+    else if idx < 232 {
+        // 6x6x6 color cube.
+        let n = idx - 16
+        let r = n / 36
+        let g = (n / 6) % 6
+        let b = n % 6
+        (cube_level(r) << 16) | (cube_level(g) << 8) | cube_level(b)
+    } else {
+        // Grayscale ramp.
+        let v = 8 + (idx - 232) * 10
+        let c = v.to_u32()
+        (c << 16) | (c << 8) | c
+    }
+}
+
+fn cube_level(v: u16) -> u32 {
+    if v == 0 { 0 }
+    else if v == 1 { 0x5f }
+    else if v == 2 { 0x87 }
+    else if v == 3 { 0xaf }
+    else if v == 4 { 0xd7 }
+    else { 0xff }
+}

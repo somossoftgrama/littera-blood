@@ -1,0 +1,65 @@
+namespace littera_vt
+
+/// SGR foreground colors reach the cells.
+test "sgr sets foreground and background" {
+    let t = Terminal.new(4, 16)
+    t.feed(b"\x1b[31mR\x1b[44mB\x1b[0mN")
+
+    assert t.grid.rows[0].cells[0].ch == 82 // 'R'
+    assert t.grid.rows[0].cells[0].fg == 0xcd3131
+    assert t.grid.rows[0].cells[1].ch == 66 // 'B'
+    assert t.grid.rows[0].cells[1].fg == 0xcd3131
+    assert t.grid.rows[0].cells[1].bg == 0x2472c8
+    assert t.grid.rows[0].cells[2].ch == 78 // 'N'
+    assert t.grid.rows[0].cells[2].fg == 0
+    assert t.grid.rows[0].cells[2].bg == 0
+}
+
+test "sgr 256 and truecolor" {
+    let t = Terminal.new(2, 8)
+    // 256-color index 196 is pure-ish red in the cube.
+    t.feed(b"\x1b[38;5;196mA")
+    let c1 = t.grid.rows[0].cells[0]
+    assert c1.fg == 0xff0000
+    // 24-bit color.
+    t.feed(b"\x1b[38;2;18;52;86mB")
+    let c2 = t.grid.rows[0].cells[1]
+    assert c2.fg == 0x123456
+}
+
+test "sgr attributes set flags" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b[1;3;4;7mX")
+    let c = t.grid.rows[0].cells[0]
+    assert c.flags == (FLAG_BOLD | FLAG_ITALIC | FLAG_UNDERLINE | FLAG_INVERSE)
+    t.feed(b"\x1b[24mY")
+    let d = t.grid.rows[0].cells[1]
+    assert d.flags == (FLAG_BOLD | FLAG_ITALIC | FLAG_INVERSE)
+}
+
+test "grid resize keeps content and pads" {
+    let t = Terminal.new(4, 12)
+    t.feed(b"hello")
+    t.resize(2, 8)
+
+    assert t.grid.rows_count == 2
+    assert t.grid.cols == 8
+    assert t.grid.rows[0].cells[0].ch == 104 // 'h'
+    assert t.grid.rows[0].cells[4].ch == 111 // 'o'
+
+    // Grow again: new rows come in blank.
+    t.resize(5, 20)
+    assert t.grid.rows_count == 5
+    assert t.grid.cols == 20
+    assert t.grid.rows[0].cells[0].ch == 104
+    assert t.grid.rows[4].cells[0].ch == 32
+    assert t.grid.rows[4].cells.len() == 20
+}
+
+test "resize clamps the cursor" {
+    let t = Terminal.new(4, 12)
+    t.feed(b"abc\x1b[4;10H") // move cursor to row 4, col 10 (1-based)
+    t.resize(2, 6)
+    assert t.grid.cursor_row < 2
+    assert t.grid.cursor_col < 6
+}

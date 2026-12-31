@@ -17,6 +17,7 @@ extern "C" {
     fn littera_vt_feed(handle: u64, bytes: *const u8, bytes_len: u64, len: u64);
     // `mut [u8]` out-parameter arrives as (ptr, size_t).
     fn littera_vt_snapshot(handle: u64, out: *mut u8, out_len: u64) -> u64;
+    fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64;
     fn littera_vt_free(handle: u64);
 
     // Blood embedding runtime: a foreign thread must register before calling
@@ -112,6 +113,18 @@ impl Terminal {
         assert_no_trap("littera_vt_feed");
     }
 
+    /// Resize the grid in the Blood core.
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let ok = unsafe { littera_vt_resize(self.handle, rows as u64, cols as u64) };
+        assert_no_trap("littera_vt_resize");
+        assert_eq!(ok, 1, "blood rejected the resize");
+        self.rows = rows;
+        self.cols = cols;
+    }
+
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
@@ -169,6 +182,28 @@ mod tests {
         let lines = term.render();
         assert_eq!(lines[0], "one");
         assert_eq!(lines[1], "two");
+    }
+
+    #[test]
+    fn resize_keeps_text_and_updates_shape() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(4, 16);
+        term.feed(b"hello");
+        term.resize(2, 8);
+        assert_eq!(term.rows(), 2);
+        assert_eq!(term.cols(), 8);
+        assert_eq!(term.render()[0], "hello");
+        assert_eq!(term.snapshot().len(), 16);
+    }
+
+    #[test]
+    fn colors_from_sgr_reach_the_rust_side() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"\x1b[31mR\x1b[0m");
+        let cells = term.snapshot();
+        assert_eq!(cells[0].ch, 'R' as u32);
+        assert_eq!(cells[0].fg, 0xcd3131);
     }
 
     #[test]

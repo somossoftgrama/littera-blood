@@ -115,7 +115,61 @@ pub fn Grid.snapshot_bytes(g: Grid, mut out: [u8]) -> u64 {
     count
 }
 
+/// Print a character with explicit colors and flags, advancing the cursor.
+pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16) {
+    if g.cursor_col >= g.cols {
+        g.cursor_col = 0
+        g.cursor_row = g.cursor_row + 1
+        if g.cursor_row >= g.rows_count {
+            g.scroll_up()
+            g.cursor_row = g.rows_count - 1
+        }
+    }
+    let row_idx = g.cursor_row
+    let col_idx = g.cursor_col
+    g.rows[row_idx].cells[col_idx] = Cell { ch: ch, fg: fg, bg: bg, flags: flags }
+    g.cursor_col = g.cursor_col + 1
+}
+
 /// Scroll the grid up by one line.
+/// Resize the grid, keeping the top-left content that still fits.
+pub fn Grid.resize(mut g: Grid, rows: u64, cols: u64) {
+    let new_rows = if rows > 0 { rows } else { 1 }
+    let new_cols = if cols > 0 { cols } else { 1 }
+
+    // Columns first: pad or trim every existing row.
+    for r in 0..g.rows.len() {
+        let have = g.rows[r].cells.len()
+        if new_cols > have {
+            let extra = new_cols - have
+            for _ in 0..extra {
+                g.rows[r].cells.push(Cell.blank())
+            }
+        } else if new_cols < have {
+            while g.rows[r].cells.len() > new_cols {
+                let _ = g.rows[r].cells.pop() ?? Cell.blank()
+            }
+        }
+    }
+
+    // Rows: append blanks or drop the tail.
+    if new_rows > g.rows_count {
+        let extra = new_rows - g.rows_count
+        for _ in 0..extra {
+            g.rows.push(Row.new(new_cols))
+        }
+    } else if new_rows < g.rows_count {
+        while g.rows.len() > new_rows {
+            let _ = g.rows.pop() ?? Row.new(new_cols)
+        }
+    }
+
+    g.rows_count = new_rows
+    g.cols = new_cols
+    if g.cursor_row >= g.rows_count { g.cursor_row = g.rows_count - 1 }
+    if g.cursor_col >= g.cols { g.cursor_col = g.cols - 1 }
+}
+
 pub fn Grid.scroll_up(mut g: Grid) {
     if g.rows_count == 0 { return }
     // Shift rows up

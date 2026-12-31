@@ -384,15 +384,24 @@ impl GpuRenderer {
                 let x = col as f32 * cell_w;
                 let y = row as f32 * cell_h;
 
+                let inverse = (cell.flags & 8) != 0;
+                let eff_bg = if inverse { cell.fg } else { cell.bg };
+                let eff_fg = if inverse { cell.bg } else { cell.fg };
+
                 // Background: only needed when it differs from the clear color.
-                if cell.bg != 0 {
-                    let c = unpack_rgb(cell.bg);
-                    let color = [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        1.0,
-                    ];
+                if eff_bg != 0 || inverse {
+                    let color = if eff_bg != 0 {
+                        let c = unpack_rgb(eff_bg);
+                        [
+                            c[0] as f32 / 255.0,
+                            c[1] as f32 / 255.0,
+                            c[2] as f32 / 255.0,
+                            1.0,
+                        ]
+                    } else {
+                        // Inverse with default background: use the theme foreground.
+                        fg
+                    };
                     push_quad(
                         &mut verts,
                         (x, y, cell_w, cell_h),
@@ -417,14 +426,17 @@ impl GpuRenderer {
                 let gy = baseline - entry.top;
                 let color = if entry.is_color {
                     [1.0, 1.0, 1.0, 1.0]
-                } else if cell.fg != 0 {
-                    let c = unpack_rgb(cell.fg);
+                } else if eff_fg != 0 {
+                    let c = unpack_rgb(eff_fg);
                     [
                         c[0] as f32 / 255.0,
                         c[1] as f32 / 255.0,
                         c[2] as f32 / 255.0,
                         1.0,
                     ]
+                } else if inverse {
+                    // Inverse with default fg: paint with the theme background.
+                    [bg[0], bg[1], bg[2], 1.0]
                 } else {
                     fg
                 };

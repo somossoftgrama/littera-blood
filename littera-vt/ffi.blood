@@ -79,6 +79,21 @@ pub fn littera_vt_snapshot(handle: u64, mut out: [u8]) -> u64 {
     count
 }
 
+/// Resize the grid. Returns 1 on success, 0 for an invalid handle.
+/// Exported as `littera_vt_resize` for C/Rust FFI.
+@export("littera_vt_resize")
+pub fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    term.resize(rows, cols)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    1
+}
+
 /// Free a terminal instance. Exported as `littera_vt_free` for C/Rust FFI.
 @export("littera_vt_free")
 pub fn littera_vt_free(handle: u64) {
