@@ -233,6 +233,21 @@ fn put_utf8(mut out: [u8], at: u64, ch: u32) -> u64 {
     }
 }
 
+/// Take a pending OSC 52 query flag (1 when the program asked for the
+/// clipboard). Exported as `littera_vt_clipboard_query`.
+@export("littera_vt_clipboard_query")
+pub fn littera_vt_clipboard_query(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let asked = term.take_clipboard_query()
+    std.hot.box_restore<Terminal>(move lease, move term)
+    if asked { 1 } else { 0 }
+}
+
 /// Set the scrollback line limit. Exported as `littera_vt_set_scrollback`.
 @export("littera_vt_set_scrollback")
 pub fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64 {

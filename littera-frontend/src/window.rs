@@ -93,6 +93,41 @@ pub fn encode_mouse(code: u8, col: usize, row: usize, release: bool, sgr: bool) 
     }
 }
 
+/// OSC 52 policy: may programs set the clipboard?
+pub fn osc52_write_allowed(policy: &str) -> bool {
+    policy != "disabled"
+}
+
+/// OSC 52 policy: may programs read the clipboard?
+pub fn osc52_read_allowed(policy: &str) -> bool {
+    policy == "copy_paste"
+}
+
+/// Standard base64 (with padding), for answering OSC 52 queries.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Map the config's cursor style name onto the renderer enum.
 pub fn cursor_style_from(name: &str) -> CursorStyle {
     match name.to_ascii_lowercase().as_str() {
@@ -625,20 +660,33 @@ impl App {
         }
     }
 
-    /// Push an OSC 52 clipboard payload to the system clipboard.
+    /// Apply the `osc52` policy: honour writes, answer queries when allowed.
     fn sync_clipboard(&mut self) {
         let Some(tab) = self.active_tab() else {
             return;
         };
+        let policy = self.settings.osc52.clone();
         let payload = tab.term.take_clipboard();
-        if payload.is_empty() {
-            return;
+        let asked = tab.term.take_clipboard_query();
+
+        if !payload.is_empty() && osc52_write_allowed(&policy) {
+            if let Ok(text) = String::from_utf8(payload) {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(text);
+                }
+            }
         }
-        let Ok(text) = String::from_utf8(payload) else {
-            return;
-        };
-        if let Some(cb) = self.clipboard.as_mut() {
-            let _ = cb.set_text(text);
+        if asked && osc52_read_allowed(&policy) {
+            // Answer the query with the current clipboard, base64 encoded.
+            let text = self
+                .clipboard
+                .as_mut()
+                .and_then(|cb| cb.get_text().ok())
+                .unwrap_or_default();
+            let reply = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+            if let Some(tab) = self.active_tab() {
+                tab.pty.write(reply.as_bytes());
+            }
         }
     }
 
@@ -1132,6 +1180,27 @@ mod tests {
         let ctrl = ModifiersState::CONTROL;
         assert_eq!(encode_key(&key("c"), None, true, ctrl), Some(vec![0x03]));
         assert_eq!(encode_key(&key("d"), None, true, ctrl), Some(vec![0x04]));
+    }
+
+    #[test]
+    fn base64_encode_matches_the_standard_alphabet() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hi"), "aGk=");
+        assert_eq!(base64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(base64_encode(&[0xff, 0x00, 0xab]), "/wCr");
+    }
+
+    #[test]
+    fn osc52_policy_gates_reads_and_writes() {
+        assert!(osc52_write_allowed("only_copy"));
+        assert!(!osc52_write_allowed("disabled"));
+        assert!(osc52_write_allowed("copy_paste"));
+        assert!(!osc52_read_allowed("only_copy"));
+        assert!(!osc52_read_allowed("disabled"));
+        assert!(osc52_read_allowed("copy_paste"));
     }
 
     #[test]

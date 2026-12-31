@@ -26,6 +26,7 @@ extern "C" {
     fn littera_vt_clipboard(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_set_scrollback(handle: u64, limit: u64) -> u64;
     fn littera_vt_mouse(handle: u64) -> u64;
+    fn littera_vt_clipboard_query(handle: u64) -> u64;
     fn littera_vt_text(
         handle: u64,
         r0: u64,
@@ -190,6 +191,13 @@ impl Terminal {
     pub fn cwd(&self) -> String {
         let bytes = self.read_bytes(littera_vt_cwd, "littera_vt_cwd");
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// True when the program asked for the clipboard (OSC 52 query).
+    pub fn take_clipboard_query(&self) -> bool {
+        let asked = unsafe { littera_vt_clipboard_query(self.handle) };
+        assert_no_trap("littera_vt_clipboard_query");
+        asked == 1
     }
 
     /// Clipboard payload queued by OSC 52, cleared after reading.
@@ -383,6 +391,17 @@ mod tests {
         assert_eq!(term.mouse_mode(), (1000, true));
         term.feed(b"\x1b[?1000l");
         assert_eq!(term.mouse_mode().0, 0);
+    }
+
+    #[test]
+    fn clipboard_query_crosses_the_ffi() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        assert!(!term.take_clipboard_query());
+        term.feed(b"\x1b]52;c;?\x07");
+        assert!(term.take_clipboard_query());
+        assert!(!term.take_clipboard_query());
+        assert!(term.take_clipboard().is_empty());
     }
 
     #[test]
