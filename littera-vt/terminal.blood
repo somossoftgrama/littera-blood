@@ -63,7 +63,10 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
     for b in bytes {
         let action = t.parser.advance_action(b)
         match action {
-            Action.Print { ch } => t.grid.print_styled(ch, t.fg, t.bg, t.flags),
+            Action.Print { ch } => {
+                t.grid.view_reset()
+                t.grid.print_styled(ch, t.fg, t.bg, t.flags)
+            },
             Action.Execute { b } => t.grid.execute(b),
             Action.CsiDispatch { action, params, count, private_marker } => {
                 if private_marker == 0 {
@@ -160,6 +163,11 @@ pub fn Terminal.private_mode(mut t: Terminal, action: u8, params: [u16; 16], cou
 }
 
 /// Switch to the alternate screen, stashing the visible rows and cursor.
+/// Scroll the viewport into the scrollback (positive looks back).
+pub fn Terminal.scroll(mut t: Terminal, delta: i64) -> u64 {
+    t.grid.scroll_view(delta)
+}
+
 pub fn Terminal.enter_alt(mut t: Terminal) {
     let row = t.grid.cursor_row
     let col = t.grid.cursor_col
@@ -168,6 +176,8 @@ pub fn Terminal.enter_alt(mut t: Terminal) {
     t.saved_row = row
     t.saved_col = col
     t.alt = true
+    t.grid.history_enabled = false
+    t.grid.view_reset()
 }
 
 /// Return to the main screen with its rows and cursor intact.
@@ -178,6 +188,8 @@ pub fn Terminal.leave_alt(mut t: Terminal) {
     t.grid.cursor_to(t.saved_row, t.saved_col)
     t.grid.reset_region()
     t.alt = false
+    t.grid.history_enabled = true
+    t.grid.view_reset()
 }
 
 /// Remember the cursor position (DECSC).

@@ -19,6 +19,7 @@ extern "C" {
     fn littera_vt_snapshot(handle: u64, out: *mut u8, out_len: u64) -> u64;
     fn littera_vt_resize(handle: u64, rows: u64, cols: u64) -> u64;
     fn littera_vt_cursor(handle: u64) -> u64;
+    fn littera_vt_scroll(handle: u64, delta: i64) -> u64;
     fn littera_vt_free(handle: u64);
 
     // Blood embedding runtime: a foreign thread must register before calling
@@ -135,6 +136,13 @@ impl Terminal {
         (row, col, (v & 1) != 0)
     }
 
+    /// Scroll the viewport into the scrollback; positive looks back.
+    pub fn scroll(&mut self, delta: i64) -> usize {
+        let v = unsafe { littera_vt_scroll(self.handle, delta) };
+        assert_no_trap("littera_vt_scroll");
+        v as usize
+    }
+
     /// Pull a snapshot of the visible grid from Blood.
     pub fn snapshot(&self) -> Vec<Cell> {
         let mut buf = vec![0u8; self.rows * self.cols * CELL_BYTES];
@@ -238,6 +246,21 @@ mod tests {
         assert_eq!(term.render()[0], "alt");
         term.feed(b"\x1b[?1049l");
         assert_eq!(term.render()[0], "main");
+    }
+
+    #[test]
+    fn scrollback_is_visible_from_rust() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"one\r\ntwo\r\nthree");
+        // "one" scrolled off the top.
+        assert_eq!(term.render()[0], "two");
+        let view = term.scroll(1);
+        assert_eq!(view, 1);
+        assert_eq!(term.render()[0], "one");
+        // New output snaps back to live.
+        term.feed(b"!");
+        assert_eq!(term.scroll(0), 0);
     }
 
     #[test]

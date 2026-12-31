@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -110,7 +110,7 @@ impl App {
     fn redraw(&mut self) {
         let (Some(gpu), Some(term), Some(config), Some(surface)) = (
             self.gpu.as_mut(),
-            self.term.as_ref(),
+            self.term.as_mut(),
             self.config.as_ref(),
             self.surface.as_ref(),
         ) else {
@@ -132,7 +132,12 @@ impl App {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let cells = term.snapshot();
         let (crow, ccol, cvis) = term.cursor();
-        gpu.set_cursor(if cvis { Some((crow, ccol)) } else { None });
+        let scroll_view = term.scroll(0);
+        gpu.set_cursor(if cvis && scroll_view == 0 {
+            Some((crow, ccol))
+        } else {
+            None
+        });
         gpu.render_to_view(
             &view,
             config.width,
@@ -283,6 +288,20 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_grid_size();
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i64,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as i64,
+                };
+                if lines != 0 {
+                    if let Some(term) = self.term.as_mut() {
+                        term.scroll(lines);
+                    }
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),

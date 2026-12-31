@@ -51,7 +51,7 @@ pub fn littera_vt_snapshot(handle: u64, mut out: [u8]) -> u64 {
     while i < count {
         let r = i / cols
         let c = i % cols
-        let cell = term.grid.rows[r].cells[c]
+        let cell = term.grid.visible_cell(r, c)
         let at = i * 16
         let ch = cell.ch
         out[at] = (ch & 255u32).to_u8()
@@ -108,6 +108,21 @@ pub fn littera_vt_cursor(handle: u64) -> u64 {
     let vis = if visible { 1u64 } else { 0u64 }
     std.hot.box_restore<Terminal>(move lease, move term)
     (row << 40u64) | (col << 8u64) | vis
+}
+
+/// Scroll the viewport by `delta` lines (signed). Returns the new offset.
+/// Exported as `littera_vt_scroll` for C/Rust FFI.
+@export("littera_vt_scroll")
+pub fn littera_vt_scroll(handle: u64, delta: i64) -> u64 {
+    if handle == 0 {
+        return 0
+    }
+    let claim = std.hot.try_box_lease<Terminal>(handle, std.hot.box_key<Terminal>())
+    let .Claimed(taken) = move claim else { return 0 }
+    let (lease, term) = taken
+    let view = term.scroll(delta)
+    std.hot.box_restore<Terminal>(move lease, move term)
+    view
 }
 
 /// Free a terminal instance. Exported as `littera_vt_free` for C/Rust FFI.

@@ -45,6 +45,10 @@ pub struct Grid {
     cursor_col: u64,
     top: u64,
     bottom: u64,
+    history: Vec<Row>,
+    hist_limit: u64,
+    view: u64,
+    history_enabled: bool,
 }
 
 pub fn Grid.new(rows: u64, cols: u64) -> Grid {
@@ -62,6 +66,10 @@ pub fn Grid.new(rows: u64, cols: u64) -> Grid {
         cursor_col: 0,
         top: 0,
         bottom: r_count - 1,
+        history: Vec.new(),
+        hist_limit: 1000,
+        view: 0,
+        history_enabled: true,
     }
 }
 
@@ -356,10 +364,20 @@ pub fn Grid.reset_region(mut g: Grid) {
 }
 
 /// Scroll lines [top, bottom] up by `n`, blanking the new lines at the bottom.
+/// When the whole screen scrolls, the lines that leave the top go to history.
 pub fn Grid.scroll_region_up(mut g: Grid, top: u64, bottom: u64, n: u64) {
     if bottom <= top { return }
     let height = bottom - top + 1
     let shift = if n < height { n } else { height }
+    let full_screen = top == 0 && bottom + 1 == g.rows_count
+    if full_screen && g.history_enabled {
+        let k: u64 = 0
+        while k < shift {
+            let line = g.rows[k].clone()
+            g.push_history(move line)
+            k = k + 1
+        }
+    }
     let i = top
     while i + shift <= bottom {
         let src = g.rows[i + shift].clone()
@@ -371,6 +389,64 @@ pub fn Grid.scroll_region_up(mut g: Grid, top: u64, bottom: u64, n: u64) {
         g.rows[j].clear()
         j = j + 1
     }
+}
+
+/// Append one line to the scrollback, dropping the oldest past the limit.
+pub fn Grid.push_history(mut g: Grid, move line: Row) {
+    if g.hist_limit == 0 { return }
+    g.history.push(move line)
+    if g.history.len() > g.hist_limit {
+        let drop = g.history.len() - g.hist_limit
+        let fresh = Vec.new()
+        let i: u64 = 0
+        for row in move std.mem.take(mut g.history) {
+            if i >= drop {
+                fresh.push(move row)
+            }
+            i = i + 1
+        }
+        g.history = fresh
+    }
+}
+
+/// Scroll the viewport into the scrollback. Positive `delta` looks back in time.
+pub fn Grid.scroll_view(mut g: Grid, delta: i64) -> u64 {
+    let cur = g.view.to_i64()
+    let total = g.history.len().to_i64()
+    let target = cur + delta
+    let clamped = if target < 0 { 0 } else if target > total { total } else { target }
+    g.view = clamped.to_u64()
+    g.view
+}
+
+/// Snap the viewport back to live output.
+pub fn Grid.view_reset(mut g: Grid) {
+    g.view = 0
+}
+
+/// Cell shown at (r, c), taking the scrollback viewport into account.
+pub fn Grid.visible_cell(g: Grid, r: u64, c: u64) -> Cell {
+    let hist = g.history.len()
+    if g.view == 0 || hist == 0 {
+        if r < g.rows_count && c < g.cols {
+            return g.rows[r].cells[c]
+        }
+        return Cell.blank()
+    }
+    let view = if g.view > hist { hist } else { g.view }
+    let start = hist - view
+    let idx = start + r
+    if idx < hist {
+        if c < g.history[idx].cells.len() {
+            return g.history[idx].cells[c]
+        }
+        return Cell.blank()
+    }
+    let row = idx - hist
+    if row < g.rows_count && c < g.cols {
+        return g.rows[row].cells[c]
+    }
+    Cell.blank()
 }
 
 /// Scroll lines [top, bottom] down by `n`, blanking the new lines at the top.

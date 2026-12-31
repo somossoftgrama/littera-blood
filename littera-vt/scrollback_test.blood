@@ -1,0 +1,62 @@
+namespace littera_vt
+
+test "lines leaving the screen go to history" {
+    let t = Terminal.new(3, 12)
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour")
+    // Three rows visible: "two", "three", "four"; "one" is in history.
+    assert t.grid.history.len() == 1
+    assert t.grid.visible_cell(0, 0).ch == 116 // 't' of "two"
+    assert t.grid.visible_cell(0, 3).ch == 32
+}
+
+test "scrolling the view shows history" {
+    let t = Terminal.new(3, 12)
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour")
+
+    let v = t.scroll(1)
+    assert v == 1
+    assert t.grid.visible_cell(0, 0).ch == 111 // 'o' of "one"
+    assert t.grid.visible_cell(1, 0).ch == 116 // 't' of "two"
+
+    let back = t.scroll(-1)
+    assert back == 0
+    assert t.grid.visible_cell(0, 0).ch == 116
+}
+
+test "new output snaps the view back to live" {
+    let t = Terminal.new(3, 12)
+    t.feed(b"a\r\nb\r\nc\r\nd")
+    let _ = t.scroll(1)
+    assert t.grid.view == 1
+    t.feed(b"e")
+    assert t.grid.view == 0
+}
+
+test "scroll is clamped to the history length" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"a\r\nb\r\nc\r\nd")
+    let v = t.scroll(50)
+    assert v == t.grid.history.len()
+}
+
+test "alternate screen does not record history" {
+    let t = Terminal.new(3, 12)
+    t.feed(b"main")
+    t.feed(b"\x1b[?1049h")
+    let before = t.grid.history.len()
+    t.feed(b"a\r\nb\r\nc\r\nd\r\ne")
+    assert t.grid.history.len() == before
+    t.feed(b"\x1b[?1049l")
+    assert t.grid.visible_cell(0, 0).ch == 109 // 'm' of "main"
+}
+
+test "history respects the configured limit" {
+    let t = Terminal.new(2, 8)
+    // Push 1005 lines through a 2-row screen with the default 1000-line limit.
+    let i: u64 = 0
+    while i < 1005 {
+        t.feed(b"x\r\n")
+        i = i + 1
+    }
+    assert t.grid.history.len() <= 1000
+}
