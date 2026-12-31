@@ -38,6 +38,8 @@ pub struct Terminal {
     links: Vec<Vec<u8>>,
     /// Hyperlink id applied to newly printed cells (0 = none).
     current_link: u16,
+    /// Live 256-color palette (OSC 4 can rewrite entries).
+    palette: Vec<u32>,
 }
 
 pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
@@ -63,6 +65,7 @@ pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
         clipboard_query: false,
         links: Vec.new(),
         current_link: 0,
+        palette: build_palette(),
     }
 }
 
@@ -315,11 +318,76 @@ fn parse_u64_prefix(buf: [u8], from: u64, to: u64) -> u64 {
     v
 }
 
+/// Hex digit value, 0 for anything else.
+fn hex_digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { (b - 48).to_u32() }
+    else if b >= 97 && b <= 102 { (b - 97 + 10).to_u32() }
+    else if b >= 65 && b <= 70 { (b - 65 + 10).to_u32() }
+    else { 0 }
+}
+
+/// Parse `#rrggbb` into 0xRRGGBB.
+fn parse_hex_rgb(seg: Vec<u8>) -> u32 {
+    if seg.len() < 7 { return 0 }
+    let r = hex_digit(seg[1]) * 16u32 + hex_digit(seg[2])
+    let g = hex_digit(seg[3]) * 16u32 + hex_digit(seg[4])
+    let b = hex_digit(seg[5]) * 16u32 + hex_digit(seg[6])
+    (r << 16u32) | (g << 8u32) | b
+}
+
+/// OSC 4: `index;spec;index;spec`. A spec of `?` is a query (ignored here).
+pub fn Terminal.apply_osc4(mut t: Terminal, rest: Vec<u8>) {
+    let len = rest.len()
+    let pos: u64 = 0
+    let idx: u16 = 0
+    let have_idx = false
+    while pos <= len {
+        let next = find_byte(rest, pos, 59)
+        let seg = rest.slice(pos, next)
+        if !have_idx {
+            idx = parse_u64_prefix(seg, 0, seg.len()).to_u16()
+            have_idx = true
+        } else {
+            if seg.len() >= 7 && seg[0] == 35 { // '#'
+                let rgb = parse_hex_rgb(seg)
+                t.pal_set(idx, rgb)
+            }
+            have_idx = false
+        }
+        if next >= len { pos = len + 1 } else { pos = next + 1 }
+    }
+}
+
+/// OSC 104: reset one or more palette entries.
+pub fn Terminal.apply_osc104(mut t: Terminal, rest: Vec<u8>) {
+    let len = rest.len()
+    if len == 0 {
+        t.pal_reset(0, true)
+        return
+    }
+    let pos: u64 = 0
+    while pos <= len {
+        let next = find_byte(rest, pos, 59)
+        let seg = rest.slice(pos, next)
+        if seg.len() > 0 {
+            let idx = parse_u64_prefix(seg, 0, seg.len()).to_u16()
+            t.pal_reset(idx, false)
+        }
+        if next >= len { pos = len + 1 } else { pos = next + 1 }
+    }
+}
+
 /// Handle an OSC payload: `number;data`.
 pub fn Terminal.osc(mut t: Terminal, buffer: Vec<u8>) {
     let len = buffer.len()
     let sep = find_byte(buffer, 0, 59) // ';'
-    if sep >= len { return }
+    if sep >= len {
+        // Bare OSC 104 (no parameters) resets the whole palette.
+        if parse_u64_prefix(buffer, 0, len) == 104 {
+            t.pal_reset(0, true)
+        }
+        return
+    }
     let num = parse_u64_prefix(buffer, 0, sep)
     let rest = buffer.slice(sep + 1, len)
 
@@ -327,6 +395,10 @@ pub fn Terminal.osc(mut t: Terminal, buffer: Vec<u8>) {
         t.title = rest
     } else if num == 7 {
         t.cwd = strip_file_url(rest)
+    } else if num == 4 {
+        t.apply_osc4(rest)
+    } else if num == 104 {
+        t.apply_osc104(rest)
     } else if num == 8 {
         // 8;params;URI: an empty URI closes the hyperlink.
         let sep2 = find_byte(rest, 0, 59)
@@ -459,6 +531,48 @@ pub fn Terminal.take_clipboard(mut t: Terminal) -> Vec<u8> {
     out
 }
 
+/// Default 256-color palette.
+fn build_palette() -> Vec<u32> {
+    let p = Vec.new()
+    let i: u16 = 0
+    while i < 256 {
+        p.push(palette_color(i))
+        i = i + 1
+    }
+    p
+}
+
+/// Color for index `idx` from the live palette, falling back to the default.
+pub fn Terminal.pal_get(t: Terminal, idx: u16) -> u32 {
+    let i = idx.to_u64()
+    if i < t.palette.len() {
+        t.palette[i]
+    } else {
+        palette_color(idx)
+    }
+}
+
+/// Rewrite one palette entry (OSC 4).
+pub fn Terminal.pal_set(mut t: Terminal, idx: u16, rgb: u32) {
+    let i = idx.to_u64()
+    if i < 256 {
+        t.palette[i] = rgb
+    }
+}
+
+/// Reset palette entries to their defaults (OSC 104).
+pub fn Terminal.pal_reset(mut t: Terminal, idx: u16, all: bool) {
+    if all {
+        let i: u16 = 0
+        while i < 256 {
+            t.pal_set(i, palette_color(i))
+            i = i + 1
+        }
+    } else {
+        t.pal_set(idx, palette_color(idx))
+    }
+}
+
 /// Apply a Select Graphic Rendition sequence.
 pub fn Terminal.sgr(mut t: Terminal, params: [u16; 16], count: u64) {
     let i: u64 = 0
@@ -485,15 +599,15 @@ pub fn Terminal.sgr(mut t: Terminal, params: [u16; 16], count: u64) {
         } else if p == 27 {
             t.flags = t.flags & (65535u16 - FLAG_INVERSE)
         } else if p >= 30 && p <= 37 {
-            t.fg = palette_color(p - 30)
+            t.fg = t.pal_get(p - 30)
         } else if p >= 90 && p <= 97 {
-            t.fg = palette_color(p - 90 + 8)
+            t.fg = t.pal_get(p - 90 + 8)
         } else if p == 39 {
             t.fg = 0
         } else if p >= 40 && p <= 47 {
-            t.bg = palette_color(p - 40)
+            t.bg = t.pal_get(p - 40)
         } else if p >= 100 && p <= 107 {
-            t.bg = palette_color(p - 100 + 8)
+            t.bg = t.pal_get(p - 100 + 8)
         } else if p == 49 {
             t.bg = 0
         } else if p == 38 || p == 48 {
@@ -501,7 +615,7 @@ pub fn Terminal.sgr(mut t: Terminal, params: [u16; 16], count: u64) {
             let mode = if i + 1 < 16 { params[i + 1] } else { 0 }
             if mode == 5 {
                 let idx = if i + 2 < 16 { params[i + 2] } else { 0 }
-                let c = palette_color(idx)
+                let c = t.pal_get(idx)
                 if p == 38 { t.fg = c } else { t.bg = c }
                 i = i + 2
             } else if mode == 2 {

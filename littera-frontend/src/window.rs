@@ -361,7 +361,9 @@ impl App {
     fn spawn_tab(&mut self, cols: usize, rows: usize) -> Option<Tab> {
         let mut term = Terminal::new(rows, cols);
         term.set_scrollback(self.settings.scrollback);
-        let mut pty = Pty::spawn(&self.shell, cols as u16, rows as u16).ok()?;
+        let mut pty =
+            Pty::spawn_with_term(&self.shell, cols as u16, rows as u16, &self.settings.term)
+                .ok()?;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         if let Some(rx) = pty.take_output() {

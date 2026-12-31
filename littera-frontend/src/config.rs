@@ -111,6 +111,8 @@ pub struct Config {
     pub confirm_exit: bool,
     /// OSC 52 policy: "only_copy" | "disabled" | "copy_paste".
     pub osc52: String,
+    /// `TERM` value handed to the shell.
+    pub term: String,
     /// Lines scrolled per wheel notch.
     pub mouse: MouseConfig,
 }
@@ -140,6 +142,7 @@ impl Default for Config {
             shell: None,
             confirm_exit: true,
             osc52: "only_copy".into(),
+            term: "xterm-256color".into(),
             mouse: MouseConfig::default(),
         }
     }
@@ -328,6 +331,13 @@ mod tests {
         assert_eq!(cfg.font.line_height, 1.25);
         assert_eq!(cfg.theme.background, "#141416");
         assert_eq!(cfg.scrollback, 10_000);
+    }
+
+    #[test]
+    fn term_defaults_and_can_be_overridden() {
+        assert_eq!(parse("").unwrap().term, "xterm-256color");
+        let cfg = parse("term = \"xterm-kitty\"\n").unwrap();
+        assert_eq!(cfg.term, "xterm-kitty");
     }
 
     #[test]

@@ -138,6 +138,10 @@ pub fn Grid.snapshot_bytes(g: Grid, mut out: [u8]) -> u64 {
 
 /// Print a character with explicit colors and flags, advancing the cursor.
 pub fn Grid.print_styled(mut g: Grid, ch: u32, fg: u32, bg: u32, flags: u16, link: u16) {
+    // Combining marks, joiners and variation selectors take no cell.
+    if is_zero_width(ch) {
+        return
+    }
     let wide = is_wide(ch)
     // A wide character needs two free cells; wrap early when only one is left.
     if g.cursor_col >= g.cols || (wide && g.cursor_col + 1 >= g.cols) {
@@ -568,6 +572,24 @@ pub fn Grid.insert_chars(mut g: Grid, n: u64) {
         i = i - 1
     }
     g.rows[r].blank_from(c, c + n)
+}
+
+/// Zero-width codepoints: combining marks, joiners and variation selectors.
+pub fn is_zero_width(ch: u32) -> bool {
+    (ch >= 0x0300u32 && ch <= 0x036fu32)
+        || (ch >= 0x0483u32 && ch <= 0x0489u32)
+        || (ch >= 0x0591u32 && ch <= 0x05bdu32)
+        || (ch >= 0x0610u32 && ch <= 0x061au32)
+        || (ch >= 0x064bu32 && ch <= 0x065fu32)
+        || (ch >= 0x1ab0u32 && ch <= 0x1affu32)
+        || (ch >= 0x1dc0u32 && ch <= 0x1dffu32)
+        || (ch >= 0x200bu32 && ch <= 0x200fu32)
+        || (ch == 0x202au32)
+        || (ch >= 0x20d0u32 && ch <= 0x20ffu32)
+        || (ch == 0xfeffu32)
+        || (ch >= 0xfe00u32 && ch <= 0xfe0fu32)
+        || (ch >= 0xfe20u32 && ch <= 0xfe2fu32)
+        || (ch >= 0xe0100u32 && ch <= 0xe01efu32)
 }
 
 /// East Asian wide / fullwidth and emoji codepoints occupy two cells.

@@ -1,0 +1,54 @@
+namespace littera_vt
+
+test "osc 4 rewrites a palette entry used by sgr" {
+    let t = Terminal.new(2, 8)
+    // Set palette entry 1 to a custom red, then print with SGR 31.
+    t.feed(b"\x1b]4;1;#112233\x07\x1b[31mX\x1b[0m")
+    let c = t.grid.visible_cell(0, 0)
+    assert c.ch == 88 // 'X'
+    assert c.fg == 0x112233
+}
+
+test "osc 4 accepts several pairs in one sequence" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]4;2;#00ff00;4;#0000ff\x07")
+    assert t.pal_get(2) == 0x00ff00
+    assert t.pal_get(4) == 0x0000ff
+    // Untouched entries keep their defaults.
+    assert t.pal_get(1) == 0xcd3131
+}
+
+test "osc 104 resets one entry or the whole palette" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]4;1;#112233;2;#445566\x07")
+    t.feed(b"\x1b]104;1\x07")
+    assert t.pal_get(1) == 0xcd3131
+    assert t.pal_get(2) == 0x445566
+    t.feed(b"\x1b]104\x07")
+    assert t.pal_get(2) == 0x0dbc79
+}
+
+test "osc 4 ignores queries and malformed colours" {
+    let t = Terminal.new(2, 8)
+    t.feed(b"\x1b]4;1;?\x07")
+    assert t.pal_get(1) == 0xcd3131
+    t.feed(b"\x1b]4;1;red\x07")
+    assert t.pal_get(1) == 0xcd3131
+}
+
+test "combining marks take no cell" {
+    let t = Terminal.new(2, 8)
+    // "e" followed by U+0301 (combining acute): one cell, no advance.
+    t.feed(b"e\xcc\x81x")
+    assert t.grid.visible_cell(0, 0).ch == 101 // 'e'
+    assert t.grid.visible_cell(0, 1).ch == 120 // 'x'
+    assert t.grid.cursor_col == 2
+}
+
+test "zero width helpers cover the common ranges" {
+    assert is_zero_width(0x0301)
+    assert is_zero_width(0x200d)
+    assert is_zero_width(0xfe0f)
+    assert !is_zero_width(101)
+    assert !is_zero_width(0x4e2d)
+}

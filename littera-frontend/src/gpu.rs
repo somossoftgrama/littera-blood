@@ -801,6 +801,33 @@ mod tests {
     }
 
     #[test]
+    fn osc4_palette_colour_reaches_the_pixels() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        // Repaint palette entry 1 as orange and draw a full block in colour 31.
+        term.feed("\x1b]4;1;#ff8800\x07\x1b[31m\u{2588}\u{2588}\u{2588}\x1b[0m".as_bytes());
+        let cells = term.snapshot();
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            return;
+        };
+        let theme = Theme::default();
+        let (w, _h, rgba) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        let target = [0xffu8, 0x88, 0x00];
+        let hits = rgba
+            .chunks_exact(4)
+            .filter(|px| {
+                (px[0] as i32 - target[0] as i32).abs() <= 2
+                    && (px[1] as i32 - target[1] as i32).abs() <= 2
+                    && (px[2] as i32 - target[2] as i32).abs() <= 2
+            })
+            .count();
+        assert!(
+            hits > 20,
+            "expected orange blocks in the render, found {hits} pixels (w={w})"
+        );
+    }
+
+    #[test]
     fn padding_leaves_a_margin_around_the_grid() {
         let _rt = Runtime::enter();
         let mut term = Terminal::new(2, 8);

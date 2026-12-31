@@ -32,6 +32,26 @@ impl Pty {
         cols: u16,
         rows: u16,
     ) -> std::io::Result<Pty> {
+        Pty::spawn_inner(program, args, cols, rows, None)
+    }
+
+    /// Spawn `program` with an explicit `TERM` value from the config.
+    pub fn spawn_with_term(
+        program: &str,
+        cols: u16,
+        rows: u16,
+        term: &str,
+    ) -> std::io::Result<Pty> {
+        Pty::spawn_inner(program, &[], cols, rows, Some(term))
+    }
+
+    fn spawn_inner(
+        program: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+        term: Option<&str>,
+    ) -> std::io::Result<Pty> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -46,8 +66,15 @@ impl Pty {
         for a in args {
             cmd.arg(a);
         }
-        if std::env::var("TERM").is_err() {
-            cmd.env("TERM", "xterm-256color");
+        match term {
+            Some(value) if !value.is_empty() => {
+                cmd.env("TERM", value);
+            }
+            _ => {
+                if std::env::var("TERM").is_err() {
+                    cmd.env("TERM", "xterm-256color");
+                }
+            }
         }
         let child = pair
             .slave
@@ -172,6 +199,36 @@ mod tests {
         assert!(
             text.contains("pty-alive"),
             "expected shell echo in pty output, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn term_from_config_reaches_the_child() {
+        if cfg!(windows) {
+            return;
+        }
+        let Ok(mut pty) = Pty::spawn_with_term("/bin/sh", 40, 4, "xterm-littera-test") else {
+            return;
+        };
+        let rx = pty.take_output().unwrap();
+        pty.write(b"echo $TERM\n");
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(chunk) => {
+                    seen.extend_from_slice(&chunk);
+                    if String::from_utf8_lossy(&seen).contains("xterm-littera-test") {
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains("xterm-littera-test"),
+            "TERM not passed: {text:?}"
         );
     }
 
