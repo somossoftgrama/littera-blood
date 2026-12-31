@@ -4,6 +4,7 @@
 //! creates a terminal through the FFI, feeds PTY bytes into it and reads a
 //! flat snapshot of the visible cells to render.
 
+pub mod gpu;
 pub mod render;
 
 const CELL_BYTES: usize = 16;

@@ -37,6 +37,19 @@ pub struct GridRenderer {
     ascent: f32,
 }
 
+/// A single rasterized glyph ready to be packed into an atlas.
+pub struct RasterGlyph {
+    pub w: u32,
+    pub h: u32,
+    /// Horizontal offset from the pen position.
+    pub left: i32,
+    /// Vertical offset from the baseline (positive is up).
+    pub top: i32,
+    pub is_color: bool,
+    /// RGBA, `w * h * 4` bytes. Mask glyphs are white with coverage in alpha.
+    pub data: Vec<u8>,
+}
+
 impl GridRenderer {
     /// `scale` is the device pixel ratio (2.0 on Retina displays).
     pub fn new(family: &str, font_size: f32, scale: f32) -> GridRenderer {
@@ -83,6 +96,11 @@ impl GridRenderer {
         (self.cell_w, self.cell_h)
     }
 
+    /// Distance from the top of a cell to the text baseline.
+    pub fn ascent(&self) -> f32 {
+        self.ascent
+    }
+
     fn shape(&mut self, text: &str) -> Vec<LayoutGlyph> {
         let attrs = Attrs::new().family(Family::Name(&self.family));
         let metrics = Metrics::new(self.font_size_px, self.cell_h);
@@ -96,6 +114,52 @@ impl GridRenderer {
             glyphs.extend(run.glyphs.iter().cloned());
         }
         glyphs
+    }
+
+    /// Shape and rasterize a single character into RGBA pixels.
+    pub fn rasterize(&mut self, ch: char) -> Option<RasterGlyph> {
+        let glyphs = self.shape(&ch.to_string());
+        let glyph = glyphs.first()?;
+        let (key, _gx, _gy) = CacheKey::new(
+            glyph.font_id,
+            glyph.glyph_id,
+            glyph.font_size,
+            (0.0, 0.0),
+            glyph.font_weight,
+            glyph.cache_key_flags,
+        );
+        let image = match self.swash.get_image(&mut self.font_system, key) {
+            Some(img) => img.clone(),
+            None => return None,
+        };
+        let (w, h) = (image.placement.width, image.placement.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let is_color = matches!(image.content, SwashContent::Color);
+        let data = match image.content {
+            SwashContent::Color => image.data.clone(),
+            SwashContent::Mask => {
+                let mut out = vec![0u8; (w * h * 4) as usize];
+                for (i, a) in image.data.iter().enumerate() {
+                    let o = i * 4;
+                    out[o] = 0xff;
+                    out[o + 1] = 0xff;
+                    out[o + 2] = 0xff;
+                    out[o + 3] = *a;
+                }
+                out
+            }
+            SwashContent::SubpixelMask => return None,
+        };
+        Some(RasterGlyph {
+            w,
+            h,
+            left: image.placement.left,
+            top: image.placement.top,
+            is_color,
+            data,
+        })
     }
 
     /// Render `cells` (row-major, `cols` per row) into a tightly packed RGBA

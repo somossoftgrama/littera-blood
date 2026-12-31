@@ -1,0 +1,654 @@
+//! wgpu renderer for the blood grid.
+//!
+//! One textured quad per background cell and one per glyph, drawn from a
+//! packed RGBA atlas built with cosmic-text + swash. Rendering targets an
+//! offscreen texture today (used by tests and the PNG snapshot); the same
+//! pipeline draws into a window surface.
+
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::render::{GridRenderer, Theme};
+use crate::Cell;
+
+const ATLAS_SIZE: u32 = 1024;
+
+const SHADER: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) mode: f32,
+};
+
+@group(0) @binding(0) var atlas_tex: texture_2d<f32>;
+@group(0) @binding(1) var atlas_samp: sampler;
+
+@vertex
+fn vs(
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) mode: f32,
+) -> VsOut {
+    var out: VsOut;
+    out.pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = uv;
+    out.color = color;
+    out.mode = mode;
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(atlas_tex, atlas_samp, in.uv);
+    if (in.mode < 0.5) {
+        // Coverage glyph: paint the foreground color through the alpha mask.
+        return vec4<f32>(in.color.rgb, in.color.a * t.a);
+    } else if (in.mode < 1.5) {
+        // Color glyph (emoji): use the atlas pixels as they are.
+        return vec4<f32>(t.rgb, t.a);
+    }
+    // Solid quad.
+    return in.color;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Vertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+    mode: f32,
+}
+
+#[derive(Clone, Copy)]
+struct AtlasEntry {
+    uv: [f32; 4],
+    w: f32,
+    h: f32,
+    left: f32,
+    top: f32,
+    is_color: bool,
+}
+
+pub struct GpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    atlas_tex: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    atlas_data: Vec<u8>,
+    atlas_x: u32,
+    atlas_y: u32,
+    atlas_row_h: u32,
+    atlas_dirty: bool,
+    glyphs: HashMap<char, Option<AtlasEntry>>,
+    vertex_buf: Option<(wgpu::Buffer, u64)>,
+    raster: GridRenderer,
+}
+
+impl GpuRenderer {
+    pub fn new(family: &str, font_size: f32, scale: f32) -> Option<GpuRenderer> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("littera-frontend-device"),
+            ..Default::default()
+        }))
+        .ok()?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("littera-frontend-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("littera-frontend-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("littera-frontend-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("littera-frontend-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("littera-frontend-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let (atlas_tex, atlas_view) = Self::create_atlas(&device);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("littera-frontend-bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let mut atlas_data = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * 4) as usize];
+        // Texel (0,0) is solid white for quad fills.
+        atlas_data[0] = 0xff;
+        atlas_data[1] = 0xff;
+        atlas_data[2] = 0xff;
+        atlas_data[3] = 0xff;
+
+        Some(GpuRenderer {
+            device,
+            queue,
+            pipeline,
+            sampler,
+            atlas_tex,
+            atlas_view,
+            bind_group,
+            atlas_data,
+            atlas_x: 1,
+            atlas_y: 0,
+            atlas_row_h: 1,
+            atlas_dirty: true,
+            glyphs: HashMap::new(),
+            vertex_buf: None,
+            raster: GridRenderer::new(family, font_size, scale),
+        })
+    }
+
+    fn create_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("littera-frontend-atlas"),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    pub fn cell_size(&self) -> (f32, f32) {
+        self.raster.cell_size()
+    }
+
+    /// Rasterize a character into the atlas on demand.
+    fn ensure_glyph(&mut self, ch: char) -> Option<AtlasEntry> {
+        if let Some(entry) = self.glyphs.get(&ch) {
+            return *entry;
+        }
+        let Some(glyph) = self.raster.rasterize(ch) else {
+            self.glyphs.insert(ch, None);
+            return None;
+        };
+        let (w, h) = (glyph.w, glyph.h);
+        if self.atlas_x + w > ATLAS_SIZE {
+            self.atlas_x = 0;
+            self.atlas_y += self.atlas_row_h + 2;
+            self.atlas_row_h = 0;
+        }
+        if self.atlas_y + h > ATLAS_SIZE {
+            self.glyphs.insert(ch, None);
+            return None;
+        }
+        let (ax, ay) = (self.atlas_x, self.atlas_y);
+        for row in 0..h {
+            let dst = (((ay + row) * ATLAS_SIZE + ax) * 4) as usize;
+            let src = (row * w * 4) as usize;
+            let len = (w * 4) as usize;
+            self.atlas_data[dst..dst + len].copy_from_slice(&glyph.data[src..src + len]);
+        }
+        self.atlas_x += w + 2;
+        self.atlas_row_h = self.atlas_row_h.max(h);
+        self.atlas_dirty = true;
+
+        let inv = 1.0 / ATLAS_SIZE as f32;
+        let entry = AtlasEntry {
+            uv: [
+                ax as f32 * inv,
+                ay as f32 * inv,
+                (ax + w) as f32 * inv,
+                (ay + h) as f32 * inv,
+            ],
+            w: w as f32,
+            h: h as f32,
+            left: glyph.left as f32,
+            top: glyph.top as f32,
+            is_color: glyph.is_color,
+        };
+        self.glyphs.insert(ch, Some(entry));
+        Some(entry)
+    }
+
+    fn upload_atlas_if_dirty(&mut self) {
+        if !self.atlas_dirty {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.atlas_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_SIZE * 4),
+                rows_per_image: Some(ATLAS_SIZE),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.atlas_dirty = false;
+    }
+
+    /// Draw the grid into a fresh offscreen texture and read the pixels back.
+    pub fn render_to_rgba(
+        &mut self,
+        cells: &[Cell],
+        cols: usize,
+        rows: usize,
+        theme: Theme,
+    ) -> (u32, u32, Vec<u8>) {
+        let (cell_w, cell_h) = self.raster.cell_size();
+        let width = (cell_w * cols as f32).ceil().max(1.0) as u32;
+        let height = (cell_h * rows as f32).ceil().max(1.0) as u32;
+
+        // Collect the glyph set for this frame before building vertices.
+        for cell in cells.iter() {
+            if let Some(ch) = char::from_u32(cell.ch) {
+                if ch != ' ' && ch != '\0' {
+                    let _ = self.ensure_glyph(ch);
+                }
+            }
+        }
+        self.upload_atlas_if_dirty();
+
+        let bg = [
+            theme.bg[0] as f32 / 255.0,
+            theme.bg[1] as f32 / 255.0,
+            theme.bg[2] as f32 / 255.0,
+            1.0,
+        ];
+        let fg = [
+            theme.fg[0] as f32 / 255.0,
+            theme.fg[1] as f32 / 255.0,
+            theme.fg[2] as f32 / 255.0,
+            1.0,
+        ];
+
+        let screen = (width as f32, height as f32);
+        let mut verts: Vec<Vertex> = Vec::with_capacity(cells.len() * 6);
+        let white_uv = [0.5 / ATLAS_SIZE as f32, 0.5 / ATLAS_SIZE as f32];
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = cells[row * cols + col];
+                let x = col as f32 * cell_w;
+                let y = row as f32 * cell_h;
+
+                // Background: only needed when it differs from the clear color.
+                if cell.bg != 0 {
+                    let c = unpack_rgb(cell.bg);
+                    let color = [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                        1.0,
+                    ];
+                    push_quad(
+                        &mut verts,
+                        (x, y, cell_w, cell_h),
+                        [white_uv[0], white_uv[1], white_uv[0], white_uv[1]],
+                        color,
+                        2.0,
+                        screen,
+                    );
+                }
+
+                let Some(ch) = char::from_u32(cell.ch) else {
+                    continue;
+                };
+                if ch == ' ' || ch == '\0' {
+                    continue;
+                }
+                let Some(entry) = self.glyphs.get(&ch).copied().flatten() else {
+                    continue;
+                };
+                let baseline = y + self.raster.ascent();
+                let gx = x + entry.left;
+                let gy = baseline - entry.top;
+                let color = if entry.is_color {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else if cell.fg != 0 {
+                    let c = unpack_rgb(cell.fg);
+                    [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                        1.0,
+                    ]
+                } else {
+                    fg
+                };
+                push_quad(
+                    &mut verts,
+                    (gx, gy, entry.w, entry.h),
+                    entry.uv,
+                    color,
+                    if entry.is_color { 1.0 } else { 0.0 },
+                    screen,
+                );
+            }
+        }
+
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("littera-frontend-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        if !verts.is_empty() {
+            let bytes = bytemuck::cast_slice(&verts);
+            let needed = bytes.len() as u64;
+            let cap = self
+                .vertex_buf
+                .as_ref()
+                .map(|(_, c)| *c)
+                .unwrap_or(0)
+                .max(needed);
+            if self.vertex_buf.as_ref().map(|(_, c)| *c).unwrap_or(0) < needed {
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("littera-frontend-verts"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.vertex_buf = Some((buf, cap));
+            }
+            if let Some((buf, _)) = &self.vertex_buf {
+                self.queue.write_buffer(buf, 0, bytes);
+            }
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("littera-frontend-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg[0] as f64,
+                            g: bg[1] as f64,
+                            b: bg[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !verts.is_empty() {
+                if let Some((buf, _)) = &self.vertex_buf {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..verts.len() as u32, 0..1);
+                }
+            }
+        }
+
+        let bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("littera-frontend-readback"),
+            size: bytes_per_row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+        let data = slice.get_mapped_range().expect("mapped range");
+
+        let mut out = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height as usize {
+            let start = y * bytes_per_row as usize;
+            out.extend_from_slice(&data[start..start + width as usize * 4]);
+        }
+        drop(data);
+        readback.unmap();
+
+        (width, height, out)
+    }
+}
+
+fn unpack_rgb(v: u32) -> [u8; 3] {
+    [
+        ((v >> 16) & 0xff) as u8,
+        ((v >> 8) & 0xff) as u8,
+        (v & 0xff) as u8,
+    ]
+}
+
+fn to_ndc(x: f32, y: f32, screen_w: f32, screen_h: f32) -> [f32; 2] {
+    [x / screen_w * 2.0 - 1.0, 1.0 - y / screen_h * 2.0]
+}
+
+fn push_quad(
+    verts: &mut Vec<Vertex>,
+    rect: (f32, f32, f32, f32),
+    uv: [f32; 4],
+    color: [f32; 4],
+    mode: f32,
+    screen: (f32, f32),
+) {
+    let (x, y, w, h) = rect;
+    let (u0, v0, u1, v1) = (uv[0], uv[1], uv[2], uv[3]);
+    let tl = Vertex {
+        pos: to_ndc(x, y, screen.0, screen.1),
+        uv: [u0, v0],
+        color,
+        mode,
+    };
+    let tr = Vertex {
+        pos: to_ndc(x + w, y, screen.0, screen.1),
+        uv: [u1, v0],
+        color,
+        mode,
+    };
+    let br = Vertex {
+        pos: to_ndc(x + w, y + h, screen.0, screen.1),
+        uv: [u1, v1],
+        color,
+        mode,
+    };
+    let bl = Vertex {
+        pos: to_ndc(x, y + h, screen.0, screen.1),
+        uv: [u0, v1],
+        color,
+        mode,
+    };
+    verts.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Runtime, Terminal};
+
+    fn ink_count(rgba: &[u8], bg: [u8; 3]) -> usize {
+        rgba.chunks_exact(4)
+            .filter(|px| {
+                (px[0] as i32 - bg[0] as i32).abs() > 8
+                    || (px[1] as i32 - bg[1] as i32).abs() > 8
+                    || (px[2] as i32 - bg[2] as i32).abs() > 8
+            })
+            .count()
+    }
+
+    #[test]
+    fn gpu_pipeline_draws_glyphs_from_blood_cells() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(4, 16);
+        term.feed(b"Hi");
+        let cells = term.snapshot();
+
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            eprintln!("no wgpu adapter available, skipping GPU test");
+            return;
+        };
+        let theme = Theme::default();
+        let (w, h, rgba) = gpu.render_to_rgba(&cells, 16, 4, theme);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let ink = ink_count(&rgba, theme.bg);
+        assert!(
+            ink > 20,
+            "expected glyph pixels from the GPU pipeline, got {ink}"
+        );
+
+        // The bottom row is empty, so its band must stay background.
+        let last_row_start = (w as usize) * 4 * ((h as usize) * 3 / 4 + 2);
+        let last_row = &rgba[last_row_start..last_row_start + (w as usize) * 4];
+        assert_eq!(ink_count(last_row, theme.bg), 0);
+    }
+
+    #[test]
+    fn gpu_frame_is_stable_across_draws() {
+        let _rt = Runtime::enter();
+        let mut term = Terminal::new(2, 8);
+        term.feed(b"aa");
+        let cells = term.snapshot();
+        let Some(mut gpu) = GpuRenderer::new("DejaVu Sans Mono", 14.0, 1.0) else {
+            eprintln!("no wgpu adapter available, skipping GPU test");
+            return;
+        };
+        let theme = Theme::default();
+        let (_, _, first) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        let (_, _, second) = gpu.render_to_rgba(&cells, 8, 2, theme);
+        assert_eq!(first, second, "repeated draws of the same grid must match");
+    }
+}

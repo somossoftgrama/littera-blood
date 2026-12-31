@@ -3,6 +3,7 @@
 //! Feeds text into the Blood terminal, pulls the cell snapshot and renders it
 //! to a PNG with the reference CPU renderer.
 
+use littera_frontend::gpu::GpuRenderer;
 use littera_frontend::render::{write_png, GridRenderer, Theme};
 use littera_frontend::{Runtime, Terminal};
 
@@ -19,8 +20,15 @@ fn main() {
 
     let cells = term.snapshot();
 
-    let mut grid = GridRenderer::new("DejaVu Sans Mono", 14.0, 2.0);
-    let (w, h, rgba) = grid.render(&cells, term.cols(), term.rows(), Theme::default());
+    let theme = Theme::default();
+    let (w, h, rgba) = match GpuRenderer::new("DejaVu Sans Mono", 14.0, 2.0) {
+        Some(mut gpu) => gpu.render_to_rgba(&cells, term.cols(), term.rows(), theme),
+        None => {
+            eprintln!("no wgpu adapter, falling back to the CPU renderer");
+            let mut grid = GridRenderer::new("DejaVu Sans Mono", 14.0, 2.0);
+            grid.render(&cells, term.cols(), term.rows(), theme)
+        }
+    };
 
     let out = std::env::args()
         .nth(1)

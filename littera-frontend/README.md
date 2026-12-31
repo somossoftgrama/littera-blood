@@ -36,5 +36,10 @@ cargo test
 cargo run -- /tmp/littera-blood.png
 ```
 
-`cargo run` renders the grid snapshot to a PNG using the reference CPU
-renderer (`src/render.rs`: cosmic-text shaping, swash rasterization).
+`cargo run` draws the grid snapshot with the wgpu pipeline (`src/gpu.rs`:
+atlas of glyphs, one textured quad per background cell and per glyph) and
+writes a PNG. If no GPU adapter is available it falls back to the CPU
+renderer (`src/render.rs`, cosmic-text shaping plus swash rasterization).
+
+`src/gpu.rs` currently renders to an offscreen texture; wiring the same
+pipeline to a `wgpu::Surface` is the next step for a live window.
